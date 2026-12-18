@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Differential test: compare this crate's find/xargs against GNU findutils
+# on the same fixture tree. Intended for Linux / macOS / WSL / Git-Bash.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT" || exit 1
+BIN="$ROOT/target/debug"
+if [ -x "$BIN/find.exe" ]; then
+  RF_FIND="$BIN/find.exe"
+  RF_XARGS="$BIN/xargs.exe"
+else
+  RF_FIND="$BIN/find"
+  RF_XARGS="$BIN/xargs"
+fi
+if [ ! -x "$RF_FIND" ] || [ ! -x "$RF_XARGS" ]; then
+  cargo build --quiet || exit 1
+fi
+
+# Locate GNU find/xargs (skip Windows' built-in find.exe which is not findutils).
+GNU_FIND=""
+GNU_XARGS=""
+for cand in find /usr/bin/find /bin/find "/c/Program Files/Git/usr/bin/find.exe"; do
+  if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
+    if "$cand" --version 2>/dev/null | grep -q "GNU findutils"; then
+      GNU_FIND="$cand"
+      break
+    fi
+  fi
+done
+for cand in xargs /usr/bin/xargs /bin/xargs "/c/Program Files/Git/usr/bin/xargs.exe"; do
+  if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
+    if "$cand" --version 2>/dev/null | grep -q "GNU findutils"; then
+      GNU_XARGS="$cand"
+      break
+    fi
+  fi
+done
+if [ -z "$GNU_FIND" ] || [ -z "$GNU_XARGS" ]; then
+  echo "SKIP: GNU findutils not found on this system"
+  exit 0
+fi
+echo "GNU: $("$GNU_FIND" --version | head -1)"
+echo "RUST: $RF_FIND"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/tree/sub/deep" "$TMP/tree/empty" "$TMP/tree/target"
+printf 'hello' > "$TMP/tree/a.txt"
+: > "$TMP/tree/b.log"
+printf 'hello world' > "$TMP/tree/sub/c.txt"
+printf 'x' > "$TMP/tree/sub/deep/d.txt"
+printf '1234567890' > "$TMP/tree/sub/deep/e.log"
+printf 'ignored' > "$TMP/tree/target/t.txt"
+ln -s a.txt "$TMP/tree/link_a" 2>/dev/null || true
+ln -s nowhere "$TMP/tree/broken" 2>/dev/null || true
+
+PASS=0
+FAIL=0
+CMP_TMP="$TMP/cmp"
+compare() {
+  local desc="$1"; shift
+  "$GNU_FIND" "$@" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
+  "$RF_FIND" "$@" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
+  # GNU find sorts nothing; sort both outputs for stable comparison.
+  sort "$CMP_TMP.gnu.out" >"$CMP_TMP.gnu.sorted"
+  sort "$CMP_TMP.rf.out" >"$CMP_TMP.rf.sorted"
+  if diff -q "$CMP_TMP.gnu.sorted" "$CMP_TMP.rf.sorted" >/dev/null && [ "$g" = "$r" ]; then
+    PASS=$((PASS+1))
+    echo "PASS: $desc"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: $desc (gnu exit=$g, rust exit=$r)"
+    diff -u "$CMP_TMP.gnu.sorted" "$CMP_TMP.rf.sorted" | head -30
+    head -3 "$CMP_TMP.rf.err"
+  fi
+}
+
+T="$TMP/tree"
+compare "default walk"                    "$T"
+compare "name glob"                       "$T" -name '*.txt'
+compare "iname glob"                      "$T" -iname '*.TXT'
+compare "type f"                          "$T" -type f
+compare "type d"                          "$T" -type d
+compare "type l"                          "$T" -type l
+compare "maxdepth 1"                      "$T" -maxdepth 1
+compare "maxdepth 2 type f"              "$T" -maxdepth 2 -type f
+compare "mindepth 2"                      "$T" -mindepth 2
+compare "depth + name"                    "$T" -depth -name '*.txt'
+compare "prune target"                   "$T" -name target -prune -o -type f -print
+compare "not + and"                       "$T" -type f ! -name '*.log' -a -name '*.txt'
+compare "or + grouping"                  "$T" \( -name '*.txt' -o -name '*.log' \) -type f
+compare "comma operator"                 "$T" -name a.txt -printf '%f,' -o -name b.log -printf '%f,'
+compare "size 0c"                         "$T" -type f -size 0c
+compare "size +5c"                        "$T" -type f -size +5c
+compare "size -5c"                        "$T" -type f -size -5c
+compare "size 1k blocks"                 "$T" -type f -size 1
+compare "empty"                           "$T" -empty
+compare "path glob"                       "$T" -path '*sub*' -type f
+compare "regex"                           "$T" -regex '.*\.log'
+compare "iregex"                          "$T" -iregex '.*\.LOG'
+compare "lname"                           "$T" -lname 'a.txt'
+compare "mtime 0"                         "$T" -name a.txt -mtime 0
+compare "mtime +1"                        "$T" -name a.txt -mtime +1
+compare "mmin -5"                         "$T" -name a.txt -mmin -5
+compare "newer"                           "$T" -newer "$T/a.txt" -type f
+compare "perm -644"                       "$T" -name a.txt -perm -644
+compare "uid"                             "$T" -uid "$(id -u)"
+compare "links 1"                         "$T" -type f -links 1
+compare "print0"                          "$T" -name '*.txt' -print0
+compare "printf %f|%y|%s"                 "$T" -type f -printf '%f|%y|%s|%d\n'
+compare "printf %P"                       "$T" -name c.txt -printf '%P\n'
+compare "printf time %TY"                 "$T" -name a.txt -printf '%TY\n'
+compare "exec ; echo"                     "$T" -name '*.log' -exec echo ITEM {} ';'
+compare "exec + echo"                     "$T" -name '*.log' -exec echo BATCH {} +
+compare "execdir ; pwd"                   "$T" -name c.txt -execdir pwd ';'
+compare "fprint"                          "$T" -name '*.log' -fprint "$CMP_TMP.fp"
+if [ -f "$CMP_TMP.fp" ]; then rm -f "$CMP_TMP.fp"; fi
+compare "quit"                            "$T" -name a.txt -print -quit
+compare "true/false"                      "$T" -name a.txt -true -o -name b.log -false
+compare "missing path exit code"          "$TMP/does-not-exist"
+
+# xargs differential tests
+compare_xargs() {
+  local desc="$1"; local input="$2"; shift 2
+  printf '%b' "$input" | "$GNU_XARGS" "$@" >"$CMP_TMP.gnu.out" 2>/dev/null; local g=$?
+  printf '%b' "$input" | "$RF_XARGS" "$@" >"$CMP_TMP.rf.out" 2>/dev/null; local r=$?
+  case "$desc" in
+    *-P*) sort "$CMP_TMP.gnu.out" -o "$CMP_TMP.gnu.out"; sort "$CMP_TMP.rf.out" -o "$CMP_TMP.rf.out" ;;
+  esac
+  if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null && [ "$g" = "$r" ]; then
+    PASS=$((PASS+1))
+    echo "PASS: xargs $desc"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: xargs $desc (gnu exit=$g, rust exit=$r)"
+    diff -u "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" | head -20
+  fi
+}
+
+compare_xargs "default echo"        "a b c\n"
+compare_xargs "-n 2"                "a b c d e\n" -n 2
+compare_xargs "-n 1 quotes"         "'a b' \"c d\" e\\ f\n" -n 1
+compare_xargs "-L 1"                "a b\nc d\n" -L 1
+compare_xargs "-L 2"                "a\nb\nc\nd\ne\n" -L 2
+compare_xargs "-I {}"               "one\ntwo words\n" -I {} printf '[%s]\n' {}
+compare_xargs "-i"                  "x\ny\n" -i printf '<%s>\n' {}
+compare_xargs "-0"                  "a b\0c\0" -0 -n 1 printf '%s\n'
+compare_xargs "-d :"                "x:y:z" -d : -n 1 printf '%s\n'
+compare_xargs "-E STOP"             "a\nSTOP\nb\n" -E STOP printf '%s\n'
+compare_xargs "empty default"       "" printf 'RAN\n'
+compare_xargs "empty -r"            "" -r printf 'RAN\n'
+compare_xargs "unmatched quote"     "'oops\n" printf '%s\n'
+compare_xargs "-P 4 -n 2"           "0\n1\n2\n3\n4\n5\n" -P 4 -n 2 sh -c 'echo "$@"' _
+compare_xargs "exit 123"            "a\n" false
+compare_xargs "exit 127"            "a\n" no-such-command-xyz
+compare_xargs "-s too small"        "a\nb\n" -s 4 -x printf '%s\n'
+
+echo
+echo "Total: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

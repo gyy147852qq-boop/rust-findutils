@@ -1,0 +1,27 @@
+[package]
+name = "rust-findutils"
+version = "0.1.0"
+edition = "2021"
+description = "A dependency-free Rust reimplementation of GNU findutils (find + xargs) with compatible CLI semantics"
+license = "MIT"
+repository = "https://github.com/gyy147852qq-boop/rust-findutils"
+keywords = ["find", "xargs", "findutils", "cli", "posix"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "rust_findutils"
+path = "src/lib.rs"
+
+[[bin]]
+name = "find"
+path = "src/bin/find.rs"
+
+[[bin]]
+name = "xargs"
+path = "src/bin/xargs.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

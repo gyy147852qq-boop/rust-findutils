@@ -1,0 +1,690 @@
+//! End-to-end CLI tests for the `find` and `xargs` binaries.
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const FIND: &str = env!("CARGO_BIN_EXE_find");
+const XARGS: &str = env!("CARGO_BIN_EXE_xargs");
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempTree {
+    root: PathBuf,
+}
+
+impl TempTree {
+    fn new(tag: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "rust-findutils-cli-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        TempTree { root }
+    }
+    fn file(&self, rel: &str, content: &str) {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+    fn dir(&self, rel: &str) {
+        fs::create_dir_all(self.root.join(rel)).unwrap();
+    }
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+    /// Absolute path with the platform separator, matching `find` output.
+    fn s(&self, rel: &str) -> String {
+        let mut out = self.root.to_string_lossy().into_owned();
+        if !rel.is_empty() {
+            for comp in rel.split('/') {
+                out.push(std::path::MAIN_SEPARATOR);
+                out.push_str(comp);
+            }
+        }
+        out
+    }
+    fn root_s(&self) -> String {
+        self.root.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempTree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn out_lines(o: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|s| s.trim_end_matches('\r').trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+fn run_find(args: &[&str]) -> Output {
+    Command::new(FIND).args(args).output().unwrap()
+}
+
+fn run_xargs(args: &[String], stdin_data: &[u8]) -> Output {
+    let mut child = Command::new(XARGS)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(stdin_data).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+/// A portable "echo" prefix: `echo` on Unix, `cmd /C echo` on Windows.
+fn echo_cmd() -> Vec<String> {
+    if cfg!(windows) {
+        vec!["cmd".into(), "/C".into(), "echo".into()]
+    } else {
+        vec!["echo".into()]
+    }
+}
+
+fn build_tree() -> TempTree {
+    let t = TempTree::new("tree");
+    t.file("a.txt", "hello");
+    t.file("b.log", "");
+    t.file("sub/c.txt", "hello world");
+    t.file("sub/deep/d.txt", "x");
+    t.file("sub/deep/e.log", "1234567890");
+    t.dir("empty_dir");
+    t
+}
+
+#[test]
+fn find_walks_tree_default_print() {
+    let t = build_tree();
+    let o = run_find(&[&t.root_s()]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let got = sorted(out_lines(&o));
+    let expected = sorted(vec![
+        t.s(""),
+        t.s("a.txt"),
+        t.s("b.log"),
+        t.s("sub"),
+        t.s("sub/c.txt"),
+        t.s("sub/deep"),
+        t.s("sub/deep/d.txt"),
+        t.s("sub/deep/e.log"),
+        t.s("empty_dir"),
+    ]);
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn find_name_iname_type_and_operators() {
+    let t = build_tree();
+    let o = run_find(&[&t.root_s(), "-name", "*.txt"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("a.txt"), t.s("sub/c.txt"), t.s("sub/deep/d.txt")])
+    );
+
+    let o = run_find(&[&t.root_s(), "-iname", "*.TXT", "-type", "f"]);
+    assert_eq!(out_lines(&o).len(), 3);
+
+    let o = run_find(&[&t.root_s(), "-type", "d"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s(""), t.s("sub"), t.s("sub/deep"), t.s("empty_dir")])
+    );
+
+    // Grouping + OR + NOT
+    let o = run_find(&[
+        &t.root_s(),
+        "(",
+        "-name",
+        "*.txt",
+        "-o",
+        "-name",
+        "*.log",
+        ")",
+        "-type",
+        "f",
+        "-not",
+        "-name",
+        "d.txt",
+    ]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![
+            t.s("a.txt"),
+            t.s("b.log"),
+            t.s("sub/c.txt"),
+            t.s("sub/deep/e.log")
+        ])
+    );
+}
+
+#[test]
+fn find_maxdepth_mindepth() {
+    let t = build_tree();
+    let o = run_find(&[&t.root_s(), "-maxdepth", "1"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![
+            t.s(""),
+            t.s("a.txt"),
+            t.s("b.log"),
+            t.s("sub"),
+            t.s("empty_dir")
+        ])
+    );
+    let o = run_find(&[&t.root_s(), "-mindepth", "2", "-type", "f"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![
+            t.s("sub/c.txt"),
+            t.s("sub/deep/d.txt"),
+            t.s("sub/deep/e.log")
+        ])
+    );
+}
+
+#[test]
+fn find_path_and_regex() {
+    let t = build_tree();
+    let o = run_find(&[&t.root_s(), "-path", "*sub*", "-type", "f"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![
+            t.s("sub/c.txt"),
+            t.s("sub/deep/d.txt"),
+            t.s("sub/deep/e.log")
+        ])
+    );
+
+    let o = run_find(&[&t.root_s(), "-regex", ".*\\.log"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("b.log"), t.s("sub/deep/e.log")])
+    );
+}
+
+#[test]
+fn find_size_and_empty() {
+    let t = build_tree();
+    let o = run_find(&[&t.root_s(), "-type", "f", "-size", "0c"]);
+    assert_eq!(out_lines(&o), vec![t.s("b.log")]);
+
+    let o = run_find(&[&t.root_s(), "-type", "f", "-size", "+5c"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("sub/c.txt"), t.s("sub/deep/e.log")])
+    );
+
+    let o = run_find(&[&t.root_s(), "-type", "f", "-size", "-5c"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("b.log"), t.s("sub/deep/d.txt")])
+    );
+
+    let o = run_find(&[&t.root_s(), "-empty"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("b.log"), t.s("empty_dir")])
+    );
+}
+
+#[test]
+fn find_delete_files_and_tree() {
+    let t = build_tree();
+    let o = run_find(&[&t.root_s(), "-name", "*.log", "-delete"]);
+    assert!(o.status.success());
+    assert!(!t.path("b.log").exists());
+    assert!(!t.path("sub/deep/e.log").exists());
+    assert!(t.path("a.txt").exists());
+
+    // A non-empty directory cannot be deleted with -delete (same as GNU find).
+    let o = run_find(&[&t.root_s(), "-name", "deep", "-delete"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(t.path("sub/deep").exists());
+
+    // -delete implies -depth, so a whole tree is removed bottom-up.
+    let t2 = TempTree::new("delete");
+    t2.file("nested/a/b/file.txt", "x");
+    let o = run_find(&[&t2.root_s(), "-delete"]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!t2.path("nested").exists());
+}
+
+#[test]
+fn find_prune() {
+    let t = build_tree();
+    let o = run_find(&[
+        &t.root_s(),
+        "-name",
+        "sub",
+        "-prune",
+        "-o",
+        "-type",
+        "f",
+        "-print",
+    ]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("a.txt"), t.s("b.log")])
+    );
+}
+
+#[test]
+fn find_printf_format() {
+    let t = build_tree();
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-printf", "%f|%y|%s|%d\\n"]);
+    assert_eq!(out_lines(&o), vec!["a.txt|f|5|1"]);
+    let o = run_find(&[&t.root_s(), "-name", "c.txt", "-printf", "%P|%h\\n"]);
+    let lines = out_lines(&o);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].starts_with("sub"), "got {lines:?}");
+    assert!(lines[0].contains("c.txt|"), "got {lines:?}");
+}
+
+#[test]
+fn find_exec_semicolon_and_plus() {
+    let t = build_tree();
+    let mut args: Vec<String> = vec![t.root_s(), "-name".into(), "*.log".into(), "-exec".into()];
+    args.extend(echo_cmd());
+    args.push("ITEM:{}".into());
+    args.push(";".into());
+    let arg_refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    let o = run_find(&arg_refs);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("b.log"), "stdout={text}");
+    assert!(text.contains("e.log"), "stdout={text}");
+
+    // `-exec ... {} +` batches matches into a single invocation.
+    let mut args: Vec<String> = vec![t.root_s(), "-name".into(), "*.log".into(), "-exec".into()];
+    args.extend(echo_cmd());
+    args.push("{}".into());
+    args.push("+".into());
+    let arg_refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    let o = run_find(&arg_refs);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("b.log"), "stdout={text}");
+    assert!(text.contains("e.log"), "stdout={text}");
+}
+
+#[test]
+fn find_print0_pipes_into_xargs_null() {
+    let t = build_tree();
+    let find_out = run_find(&[&t.root_s(), "-type", "f", "-name", "*.txt", "-print0"]);
+    assert!(find_out.status.success());
+    assert_eq!(find_out.stdout.iter().filter(|&&b| b == 0).count(), 3);
+
+    let mut args = s(&["-0", "-I", "{}"]);
+    args.extend(echo_cmd());
+    args.push("GOT:{}".into());
+    let o = run_xargs(&args, &find_out.stdout);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let text = String::from_utf8_lossy(&o.stdout);
+    for f in ["a.txt", "c.txt", "d.txt"] {
+        assert!(text.contains(f), "missing {f} in {text}");
+    }
+}
+
+#[test]
+fn find_newer_and_mtime_and_quit() {
+    let t = build_tree();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let marker = t.path("marker");
+    fs::write(&marker, "m").unwrap();
+    // Nothing is strictly newer than the just-written marker.
+    let o = run_find(&[&t.root_s(), "-newer", &marker.to_string_lossy()]);
+    assert!(out_lines(&o).is_empty(), "got {:?}", out_lines(&o));
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    t.file("later.txt", "later");
+    let o = run_find(&[&t.root_s(), "-newer", &marker.to_string_lossy()]);
+    // The root directory's mtime changes when later.txt is created inside it.
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s(""), t.s("later.txt")])
+    );
+
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-mtime", "0"]);
+    assert_eq!(out_lines(&o), vec![t.s("a.txt")]);
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-mtime", "+1"]);
+    assert!(out_lines(&o).is_empty());
+
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-print", "-quit"]);
+    assert_eq!(out_lines(&o), vec![t.s("a.txt")]);
+}
+
+#[test]
+fn find_files0_from_and_fprint() {
+    let t = build_tree();
+    let list = t.path("roots.list");
+    let content = format!("{}{}", t.s("a.txt"), '\0');
+    fs::write(&list, content).unwrap();
+    let o = run_find(&["-files0-from", &list.to_string_lossy(), "-print"]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec![t.s("a.txt")]);
+
+    let outfile = t.path("out.txt");
+    let o = run_find(&[
+        &t.root_s(),
+        "-name",
+        "*.log",
+        "-fprint",
+        &outfile.to_string_lossy(),
+    ]);
+    assert!(o.status.success());
+    assert!(out_lines(&o).is_empty());
+    let written = sorted(
+        fs::read_to_string(&outfile)
+            .unwrap()
+            .lines()
+            .map(|x| x.to_string())
+            .collect(),
+    );
+    assert_eq!(written, sorted(vec![t.s("b.log"), t.s("sub/deep/e.log")]));
+}
+
+#[test]
+fn find_errors_and_exit_codes() {
+    let o = run_find(&["/definitely/not/here/xyz"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("find:"));
+
+    let o = run_find(&[".", "-bogus-predicate"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unknown predicate"));
+}
+
+#[cfg(unix)]
+#[test]
+fn find_unix_symlinks_and_perms() {
+    use std::os::unix::fs::symlink;
+    let t = build_tree();
+    symlink(t.path("a.txt"), t.path("link_to_a")).unwrap();
+    symlink("nonexistent-target", t.path("broken_link")).unwrap();
+
+    let o = run_find(&[&t.root_s(), "-type", "l"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("link_to_a"), t.s("broken_link")])
+    );
+
+    let o = run_find(&[&t.root_s(), "-lname", "*a.txt"]);
+    assert_eq!(out_lines(&o), vec![t.s("link_to_a")]);
+
+    let o = run_find(&[&t.root_s(), "-name", "link_to_a", "-xtype", "f"]);
+    assert_eq!(out_lines(&o), vec![t.s("link_to_a")]);
+
+    let o = run_find(&["-L", &t.root_s(), "-name", "link_to_a", "-type", "l"]);
+    assert!(out_lines(&o).is_empty());
+    let o = run_find(&["-L", &t.root_s(), "-name", "link_to_a", "-type", "f"]);
+    assert_eq!(out_lines(&o), vec![t.s("link_to_a")]);
+
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-perm", "-444"]);
+    assert_eq!(out_lines(&o), vec![t.s("a.txt")]);
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-perm", "777"]);
+    assert!(out_lines(&o).is_empty());
+}
+
+#[test]
+fn xargs_max_args_batching() {
+    let mut args = s(&["-n", "2"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b c d e\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a b", "c d", "e"]);
+}
+
+#[test]
+fn xargs_max_lines_batching() {
+    let mut args = s(&["-L", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b\nc d\ne\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a b", "c d", "e"]);
+
+    let mut args = s(&["-L", "2"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a\nb\nc\nd\ne\n");
+    assert_eq!(out_lines(&o), vec!["a b", "c d", "e"]);
+}
+
+#[test]
+fn xargs_replace_mode() {
+    let mut args = s(&["-I", "{}"]);
+    args.extend(echo_cmd());
+    args.push("pre-{}-post".into());
+    let o = run_xargs(&args, b"one\ntwo words\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["pre-one-post", "pre-two words-post"]);
+
+    let mut args = s(&["-i"]);
+    args.extend(echo_cmd());
+    args.push("[{}]".into());
+    let o = run_xargs(&args, b"x\ny\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["[x]", "[y]"]);
+}
+
+#[test]
+fn xargs_null_and_delimiter() {
+    let mut args = s(&["-0", "-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b\0c\0");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a b", "c"]);
+
+    let mut args = s(&["-d", ":", "-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"x:y:z");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["x", "y", "z"]);
+}
+
+#[test]
+fn xargs_quotes_and_eof_and_no_run_if_empty() {
+    let mut args = s(&["-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"'a b' \"c d\" e\\ f\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a b", "c d", "e f"]);
+
+    let args = s(&["echo"]);
+    let o = run_xargs(&args, b"'unterminated\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unmatched"));
+
+    let mut args = s(&["-E", "STOP", "-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a\nb\nSTOP\nc\n");
+    assert_eq!(out_lines(&o), vec!["a", "b"]);
+
+    let args = echo_cmd();
+    let o = run_xargs(&args, b"");
+    assert!(o.status.success());
+    let mut args = s(&["-r"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"");
+    assert!(o.status.success());
+    assert!(out_lines(&o).is_empty());
+    let mut args = s(&["-r"]);
+    args.extend(echo_cmd());
+    args.push("never".into());
+    let o = run_xargs(&args, b"");
+    assert!(out_lines(&o).is_empty());
+}
+
+#[test]
+fn xargs_verbose_and_arg_file() {
+    let t = TempTree::new("xargs");
+    let f = t.path("input.txt");
+    fs::write(&f, "p q\nr\n").unwrap();
+    let mut args = s(&["-t", "-a", &f.to_string_lossy()]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["p q r"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("echo p q r"), "stderr={err}");
+}
+
+#[test]
+fn xargs_parallel_runs_all_batches() {
+    let input: String = (0..20).map(|i| format!("{i}\n")).collect();
+    let mut args = s(&["-P", "4", "-n", "2"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, input.as_bytes());
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let got = sorted(out_lines(&o));
+    let expected = sorted(
+        (0..20)
+            .step_by(2)
+            .map(|i| format!("{i} {}", i + 1))
+            .collect(),
+    );
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn xargs_exit_codes() {
+    let args = s(&["definitely-not-a-real-command-xyz"]);
+    let o = run_xargs(&args, b"a\n");
+    assert_eq!(o.status.code(), Some(127));
+
+    if cfg!(windows) {
+        let o = run_xargs(&s(&["cmd", "/C", "exit 1"]), b"a\n");
+        assert_eq!(o.status.code(), Some(123));
+        let o = run_xargs(&s(&["cmd", "/C", "exit 255"]), b"a\n");
+        assert_eq!(o.status.code(), Some(124));
+    } else {
+        let o = run_xargs(&s(&["false"]), b"a\n");
+        assert_eq!(o.status.code(), Some(123));
+        let o = run_xargs(&s(&["sh", "-c", "exit 255"]), b"a\n");
+        assert_eq!(o.status.code(), Some(124));
+    }
+}
+
+#[test]
+fn xargs_size_limit() {
+    let mut args = s(&["-s", "8", "-x"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a\nb\nc\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("too long"));
+}
+
+#[test]
+fn xargs_help_and_version() {
+    let o = run_xargs(&s(&["--help"]), b"");
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Usage: xargs"));
+    let o = run_xargs(&s(&["--version"]), b"");
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("rust-findutils"));
+}
+
+#[test]
+fn pipeline_find_into_xargs_sequential() {
+    let t = build_tree();
+    let find_out = run_find(&[&t.root_s(), "-type", "f", "-name", "*.txt"]);
+    let mut args = s(&["-I", "{}"]);
+    args.extend(echo_cmd());
+    args.push("F:{}".into());
+    let o = run_xargs(&args, &find_out.stdout);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        text.contains("a.txt") && text.contains("c.txt") && text.contains("d.txt"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn find_execdir_unix() {
+    let t = TempTree::new("execdir");
+    t.file("sub/x.txt", "x");
+    // `-execdir` passes ./basename and runs in the file's directory.
+    let o = run_find(&[
+        &t.root_s(),
+        "-name",
+        "x.txt",
+        "-execdir",
+        "sh",
+        "-c",
+        "echo {}; pwd",
+        ";",
+    ]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("./x.txt"), "stdout={text}");
+    assert!(text.contains("sub"), "stdout={text}");
+}
