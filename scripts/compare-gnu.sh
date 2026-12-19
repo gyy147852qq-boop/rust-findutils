@@ -122,6 +122,18 @@ compare "empty"                           "$T" -empty
 compare "path glob"                       "$T" -path '*sub*' -type f
 compare "regex"                           "$T" -regex '.*\.log'
 compare "iregex"                          "$T" -iregex '.*\.LOG'
+compare "regex default emacs alternation" "$T" -regex '.*\(a\.txt\|b\.log\)'
+compare "regex default bare parens literal" "$T" -regex '.*\(txt|log\)'
+compare "regex default emacs plus"        "$T" -regex '.*[a-z]+\.log'
+compare "regextype posix-extended"        "$T" -regextype posix-extended -regex '.*(a\.txt|b\.log)'
+compare "regextype posix-extended iregex" "$T" -regextype posix-extended -iregex '.*(A\.TXT|B\.LOG)'
+compare "regextype egrep interval"        "$T" -regextype egrep -regex '.*[a-z]{1}\.log'
+compare "regextype posix-basic"           "$T" -regextype posix-basic -regex '.*\(a\.txt\|b\.log\)'
+compare "regextype posix-basic interval"  "$T" -regextype posix-basic -regex '.*[a-z]\{1\}\.log'
+compare "regextype awk posix class"       "$T" -regextype awk -regex '.*[[:alpha:]]\.log'
+compare "regextype emacs brace literal"   "$T" -regextype emacs -regex '.*[a-z]\{1\}\.log'
+compare "regex invalid expression"        "$T" -regextype posix-extended -regex '('
+compare "regextype unknown"               "$T" -regextype bogus -regex '.*'
 compare "lname"                           "$T" -lname 'a.txt'
 compare "mtime 0"                         "$T" -name a.txt -mtime 0
 compare "mtime +1"                        "$T" -name a.txt -mtime +1

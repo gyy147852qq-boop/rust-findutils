@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::glob::{wildcard_match, Case};
-use crate::regexlite::Regex;
+use crate::regexlite::{Regex, RegexSyntax};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Follow {
@@ -252,6 +252,7 @@ struct ParserState {
     tokens: Vec<String>,
     pos: usize,
     cfg: FindConfig,
+    regextype: RegexSyntax,
 }
 
 impl ParserState {
@@ -379,6 +380,11 @@ impl ParserState {
         if tok == "-noleaf" || tok == "-warn" || tok == "-nowarn" {
             return Ok(Expr::Leaf(Leaf::True));
         }
+        if tok == "-regextype" {
+            let name = self.take_arg(&tok)?;
+            self.regextype = RegexSyntax::from_regextype(&name)?;
+            return Ok(Expr::Leaf(Leaf::True));
+        }
         if !tok.starts_with('-') {
             return Err(format!("paths must precede expression: `{tok}'"));
         }
@@ -413,7 +419,8 @@ impl ParserState {
             }
             "-regex" | "-iregex" => {
                 let pat = self.take_arg(&tok)?;
-                let re = Regex::new(&pat, tok == "-iregex")?;
+                let re = Regex::new_with_syntax(&pat, tok == "-iregex", self.regextype)
+                    .map_err(|e| format!("failed to compile regular expression '{pat}': {e}"))?;
                 Leaf::Regex(re)
             }
             "-type" | "-xtype" => {
@@ -1337,7 +1344,7 @@ Operators (decreasing precedence; -and is implicit where no others are given):
       ( EXPR )   ! EXPR   -not EXPR   EXPR1 -a EXPR2   EXPR1 -and EXPR2
       EXPR1 -o EXPR2   EXPR1 -or EXPR2   EXPR1 , EXPR2
 
-Positional options (always true): -daystart -follow -regextype
+Positional options (always true): -daystart -follow -regextype TYPE
 
 Normal options (always true, specified before other expressions):
       -depth --help -maxdepth LEVELS -mindepth LEVELS -mount -noleaf
@@ -1435,6 +1442,7 @@ pub fn run(args: Vec<String>) -> i32 {
         tokens: expr_tokens,
         pos: 0,
         cfg,
+        regextype: RegexSyntax::Emacs,
     };
     // No expression at all: implicit `-print` (matches `.` recursively by default).
     let expr = if p.tokens.is_empty() {

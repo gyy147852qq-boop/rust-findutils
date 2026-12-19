@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion
-- 29 unit tests + 31–46 end-to-end CLI tests + a differential test script against GNU findutils (156–163 cases)
+- 33 unit tests + 31–46 end-to-end CLI tests + a differential test script against GNU findutils (168–175 cases)
 
 ## Prebuilt binaries
 
@@ -65,7 +65,8 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | `-name PATTERN` / `-iname PATTERN` | Match the basename against a shell wildcard (`* ? [...]`, `[!...]`, `\`) |
 | `-path PATTERN` / `-ipath` / `-wholename` / `-iwholename` | Match the whole path (`*` crosses `/`) |
 | `-lname PATTERN` / `-ilname` | Match the target of a symbolic link |
-| `-regex PATTERN` / `-iregex` | Whole-path regular expression match (ERE subset, see Limitations) |
+| `-regex PATTERN` / `-iregex` | Whole-path regular expression match; default syntax is GNU Emacs regex, configurable with `-regextype` (see Limitations) |
+| `-regextype TYPE` | Positional option: select regex syntax for subsequent `-regex`/`-iregex` tests. Accepts GNU type names mapped to Emacs (`findutils-default`, `emacs`), Basic (`posix-basic`, `posix-minimal-basic`, `grep`, `sed`, `ed`) and Extended (`posix-extended`, `posix-egrep`, `egrep`, `awk`, `gnu-awk`, `posix-awk`) syntax families |
 | `-type c` / `-xtype c` | File type: `f` file, `d` dir, `l` symlink, `b` block, `c` char, `p` FIFO, `s` socket, `D` door |
 | `-size [+-]N[cwbkMG]` | Size in bytes `c`, 2-byte words `w`, 512-byte blocks `b`, KiB `k`, MiB `M`, GiB `G` |
 | `-mtime N` / `-atime` / `-ctime` | Modification / access / status-change time in 24h periods (`+N`, `-N`, `N`); `N` may be fractional (e.g. `1.5`), following GNU's exact-timestamp window model |
@@ -168,8 +169,8 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 29 unit tests + CLI tests: 31 on Windows, 43 on macOS, 46 on Linux
-bash scripts/compare-gnu.sh   # differential test against GNU findutils (156 cases, 163 when GNU reports birth time)
+cargo test              # 33 unit tests + CLI tests: 31 on Windows, 43 on macOS, 46 on Linux
+bash scripts/compare-gnu.sh   # differential test against GNU findutils (168 cases, 175 when GNU reports birth time)
 cargo test --target x86_64-unknown-linux-musl   # static-musl build is also exercised in CI
 ```
 
@@ -177,7 +178,7 @@ The differential script builds a fixture tree, runs the same command lines throu
 
 ## Limitations / Differences from GNU findutils
 
-- `-regex` / `-iregex` use a built-in extended-regex subset (`. ^ $ * + ? | () [] [^] \d \w \s`), not the full Emacs regex syntax GNU find uses by default.
+- `-regex` / `-iregex` use the built-in regex engine. It matches GNU's default Emacs syntax (`+ ? *` bare operators; `\(...\)`, `\|` escaped grouping/alternation; braces are literal, as in GNU findutils) and maps all GNU `-regextype` names to Emacs, Basic or Extended syntax, including bracket ranges, POSIX classes (`[[:digit:]]`, `[[:^alpha:]]`), Extended `{m,n}` / Basic `\{m,n\}` interval quantifiers, and `\d \w \s` escapes. Not implemented: backreferences (`\1`), word-boundary assertions (`\b`/`\B`), collating/equivalence classes (`[.x.]`, `[=x=]`), and locale-dependent POSIX classes (classes use the C locale ASCII set). Version 0.1.4 and earlier treated `-regex` as extended syntax by default; 0.1.5 follows GNU's Emacs default, so use `-regextype posix-extended` for bare `(...)`/`(...|...)`/`{m,n}` patterns.
 - `-user NAME` / `-group NAME` and `-nouser` / `-nogroup` read `/etc/passwd` and `/etc/group` directly (no NSS/LDAP/OpenDirectory lookup) in this zero-dependency build, so accounts that exist only in a directory service are not resolved; on non-Unix platforms they never match.
 - `-perm` on Windows approximates mode bits from the read-only flag (files `444`/`666`, directories `777`).
 - `-printf` time directives (`%a %c %t %T* %A* %C* %B*`) always use English C-locale names and formats; GNU findutils 4.9.x formats `%Tx`/`%TX`/`%Tc` with the active locale's `strftime` data instead.

@@ -228,6 +228,71 @@ fn find_path_and_regex() {
         sorted(out_lines(&o)),
         sorted(vec![t.s("b.log"), t.s("sub/deep/e.log")])
     );
+
+    // GNU find's default -regex syntax is Emacs: grouping/alternation need
+    // backslashes, so bare parentheses are literals and match nothing here.
+    let all_text = sorted(vec![
+        t.s("a.txt"),
+        t.s("b.log"),
+        t.s("sub/c.txt"),
+        t.s("sub/deep/d.txt"),
+        t.s("sub/deep/e.log"),
+    ]);
+    let o = run_find(&[&t.root_s(), "-regex", ".*\\.\\(log\\|txt\\)"]);
+    assert_eq!(sorted(out_lines(&o)), all_text);
+    let o = run_find(&[&t.root_s(), "-regex", ".*\\.(log|txt)"]);
+    assert!(out_lines(&o).is_empty());
+
+    // -regextype switches to ERE-like extended syntax for subsequent tests.
+    let o = run_find(&[
+        &t.root_s(),
+        "-regextype",
+        "posix-extended",
+        "-regex",
+        ".*\\.(log|txt)",
+    ]);
+    assert_eq!(sorted(out_lines(&o)), all_text);
+    let o = run_find(&[
+        &t.root_s(),
+        "-regextype",
+        "egrep",
+        "-regex",
+        ".*[a-z]{1}\\.log",
+    ]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("b.log"), t.s("sub/deep/e.log")])
+    );
+    let o = run_find(&[
+        &t.root_s(),
+        "-regextype",
+        "posix-basic",
+        "-regex",
+        ".*[\\\\/]\\(a\\|b\\)\\.\\(txt\\|log\\)",
+    ]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("a.txt"), t.s("b.log")])
+    );
+    // POSIX character classes work in every syntax family.
+    let o = run_find(&[
+        &t.root_s(),
+        "-regextype",
+        "awk",
+        "-regex",
+        ".*[\\\\/][[:alpha:]]\\.log",
+    ]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("b.log"), t.s("sub/deep/e.log")])
+    );
+
+    let o = run_find(&[&t.root_s(), "-regextype", "bogus", "-regex", ".*"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Unknown regular expression type 'bogus'"));
+    let o = run_find(&[&t.root_s(), "-regextype", "posix-extended", "-regex", "("]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("failed to compile regular expression '('"));
 }
 
 #[test]
