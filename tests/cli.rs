@@ -1074,12 +1074,12 @@ fn find_local_times_and_ls_match_localtime() {
     );
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(
-        text.contains("Tue Jan  2 03:04:05.0000000000 2024|2024-01-02+03:04:05.0000000000|Tue 02 Jan 2024 03:04:05 AM "),
+        text.contains("Tue Jan  2 03:04:05.0000000000 2024|2024-01-02+03:04:05.0000000000|Tue Jan  2 03:04:05 2024|"),
         "{text}"
     );
     assert!(text.contains("|+0000|"), "{text}");
     assert!(
-        text.ends_with("|1704164645|01/02/2024|00|01|01|2024"),
+        text.ends_with("|1704164645|01/02/24|00|01|01|2024"),
         "{text}"
     );
 

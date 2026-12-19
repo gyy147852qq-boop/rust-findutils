@@ -144,7 +144,12 @@ compare "printf %M|%m width"              "$T" -name a.txt -printf '[%-12M][%4m]
 compare "printf %b|%k"                    "$T" -type f -printf '%b|%k\n'
 compare "printf %h|%P width"              "$T" -name d.txt -printf '[%h][%.4P]\n'
 compare "printf ctime-style"               "$T" -name a.txt -printf 'a=[%a]\nc=[%c]\nt=[%t]\n'
-compare "printf time directives"           "$T" -name a.txt -printf '%T+|%Tc|%Ts|%Tz|%TZ|%TR|%Tr|%TI|%Tp|%Tx|%TX|%TD|%Tu|%Tw|%TU|%TW|%TV|%TG|%Tg|%Th|%Tk|%Tl|%T@\n'
+compare "printf time directives"           "$T" -name a.txt -printf '%T+|%Ts|%Tz|%TZ|%TR|%Tr|%TI|%Tp|%TD|%Tu|%Tw|%TU|%TW|%TV|%TG|%Tg|%Th|%Tk|%Tl|%T@\n'
+# %Tx/%TX/%Tc changed output between findutils 4.8 and 4.9 (the latter uses
+# C-locale strftime %x/%X/%c); only compare them against GNU 4.9+.
+if find --version 2>/dev/null | head -n 1 | grep -qE '4\.(9|1[0-9]|[2-9][0-9])\.'; then
+    compare "printf time locale directives" "$T" -name a.txt -printf '%Tc|%Tx|%TX\n'
+fi
 compare "printf identity"                 "$T" -type f -printf '%f|%D|%F|%H|%S|%u|%g|%U|%G\n'
 compare "printf %S width+prec"            "$T" -type f -printf '[%8S][%.3S][%-8S][%10.2S]\n'
 compare "fstype unknown"                  "$T" -name a.txt -fstype unknown

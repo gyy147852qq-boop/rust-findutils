@@ -2975,22 +2975,25 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                         p.day,
                         p.year.rem_euclid(100)
                     )),
-                    'x' => Some(format!("{:02}/{:02}/{:04}", p.month, p.day, p.year)),
-                    'X' => Some(format!(
-                        "{:02}:{:02}:{:02}.{frac} {ampm}",
-                        h12, p.minute, p.second
-                    )),
-                    'c' => Some(format!(
-                        "{} {:02} {} {:04} {:02}:{:02}:{:02} {} {}",
-                        weekday_abbr(p.wday),
+                    // GNU findutils 4.9.x formats %Tx/%TX/%Tc via the C-locale
+                    // strftime %x/%X/%c expansions (with nanoseconds inserted
+                    // into %TX after the seconds digits).
+                    'x' => Some(format!(
+                        "{:02}/{:02}/{:02}",
+                        p.month,
                         p.day,
+                        p.year.rem_euclid(100)
+                    )),
+                    'X' => Some(format!("{hms}.{frac}")),
+                    'c' => Some(format!(
+                        "{} {} {:>2} {:02}:{:02}:{:02} {:04}",
+                        weekday_abbr(p.wday),
                         month_abbr(p.month),
-                        p.year,
-                        h12,
+                        p.day,
+                        p.hour,
                         p.minute,
                         p.second,
-                        ampm,
-                        p.zone
+                        p.year
                     )),
                     's' => Some(p.epoch.to_string()),
                     '+' => Some(format!(
