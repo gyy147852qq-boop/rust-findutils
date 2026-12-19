@@ -77,6 +77,14 @@ compare() {
 }
 
 T="$TMP/tree"
+# Non-UTF-8 file name fixture (Linux only; Git-Bash/MSYS remaps raw bytes).
+if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+  BADNAME="$(printf 'bad_\377.txt')"
+  printf 'data' > "$TMP/tree/$BADNAME" 2>/dev/null || true
+  compare "non-UTF-8 print0"              "$T" -name 'bad_*.txt' -print0
+  compare "non-UTF-8 printf %f"            "$T" -name 'bad_*.txt' -printf '%f|%s\n'
+  compare "non-UTF-8 exec"                 "$T" -name 'bad_*.txt' -exec printf '<%s>' {} ';'
+fi
 compare "default walk"                    "$T"
 compare "name glob"                       "$T" -name '*.txt'
 compare "iname glob"                      "$T" -iname '*.TXT'
@@ -111,6 +119,10 @@ compare "print0"                          "$T" -name '*.txt' -print0
 compare "printf %f|%y|%s"                 "$T" -type f -printf '%f|%y|%s|%d\n'
 compare "printf %P"                       "$T" -name c.txt -printf '%P\n'
 compare "printf time %TY"                 "$T" -name a.txt -printf '%TY\n'
+compare "printf width+prec"               "$T" -type f -printf '[%10s][%-10s][%.3f][%06d][%+d]\n'
+compare "printf %M|%m width"              "$T" -name a.txt -printf '[%-12M][%4m][%#m]\n'
+compare "printf %b|%k"                    "$T" -type f -printf '%b|%k\n'
+compare "printf %h|%P width"              "$T" -name d.txt -printf '[%h][%.4P]\n'
 compare "exec ; echo"                     "$T" -name '*.log' -exec echo ITEM {} ';'
 compare "exec + echo"                     "$T" -name '*.log' -exec echo BATCH {} +
 compare "execdir ; pwd"                   "$T" -name c.txt -execdir pwd ';'

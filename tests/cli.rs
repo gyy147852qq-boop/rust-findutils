@@ -688,3 +688,122 @@ fn find_execdir_unix() {
     assert!(text.contains("./x.txt"), "stdout={text}");
     assert!(text.contains("sub"), "stdout={text}");
 }
+
+#[test]
+fn find_printf_width_and_precision() {
+    let t = TempTree::new("printf-wp");
+    t.file("abcdef.txt", "hi");
+    let o = run_find(&[
+        &t.root_s(),
+        "-name",
+        "abcdef.txt",
+        "-printf",
+        "%04d|%12f|%-12f|%.3f|%3s|%-3s|%3d\n",
+    ]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim_end(),
+        "0001|  abcdef.txt|abcdef.txt  |abc|  2|2  |  1"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn find_preserves_non_utf8_file_names() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let t = TempTree::new("nonutf8");
+    let raw_name = b"bad_\xff.txt".to_vec();
+    let p = t.root.join(OsString::from_vec(raw_name.clone()));
+    fs::write(&p, b"data").unwrap();
+
+    let mut expected = t.root.as_os_str().as_bytes().to_vec();
+    expected.push(b'/');
+    expected.extend_from_slice(&raw_name);
+
+    // -print0 emits the raw bytes untouched
+    let o = Command::new(FIND)
+        .arg(&t.root)
+        .args(["-name", "bad_*.txt", "-print0"])
+        .output()
+        .unwrap();
+    let mut expected0 = expected.clone();
+    expected0.push(0);
+    assert!(o.status.success());
+    assert_eq!(o.stdout, expected0);
+
+    // -printf %p / %f also keep raw bytes
+    let o = Command::new(FIND)
+        .arg(&t.root)
+        .args(["-name", "bad_*.txt", "-printf", "%p\n"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let mut with_nl = expected.clone();
+    with_nl.push(b'\n');
+    assert_eq!(o.stdout, with_nl);
+    let o = Command::new(FIND)
+        .arg(&t.root)
+        .args(["-name", "bad_*.txt", "-printf", "%f\n"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let mut name_nl = raw_name.clone();
+    name_nl.push(b'\n');
+    assert_eq!(o.stdout, name_nl);
+
+    // -exec passes {} byte-for-byte to the child process
+    let o = Command::new(FIND)
+        .arg(&t.root)
+        .args([
+            "-name",
+            "bad_*.txt",
+            "-exec",
+            "sh",
+            "-c",
+            "printf '%s' \"$1\"",
+            "sh",
+            "{}",
+            ";",
+        ])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert_eq!(o.stdout, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn find_ls_and_printf_disk_blocks_match_stat() {
+    use std::os::unix::fs::MetadataExt;
+
+    let t = TempTree::new("blocks");
+    let content = "x".repeat(200_000);
+    t.file("blob.bin", &content);
+    let meta = fs::metadata(t.path("blob.bin")).unwrap();
+    let blocks = meta.blocks();
+    let kblocks = blocks.div_ceil(2);
+
+    let o = run_find(&[&t.s("blob.bin"), "-printf", "%b %k"]);
+    assert!(o.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim_end(),
+        format!("{blocks} {kblocks}")
+    );
+
+    let o = run_find(&[&t.s("blob.bin"), "-ls"]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    // inode blocks mode nlink uid gid size date...
+    assert_eq!(
+        fields.get(1).copied(),
+        Some(kblocks.to_string().as_str()),
+        "expected 1K block count {kblocks} in -ls output: {text}"
+    );
+}

@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -109,7 +110,7 @@ pub struct ExecAction {
     pub plus: bool,
     pub dir: bool,
     pub ok: bool,
-    pending: RefCell<Vec<String>>,
+    pending: RefCell<Vec<OsString>>,
     pending_dir: RefCell<Option<PathBuf>>,
     pending_bytes: Cell<usize>,
 }
@@ -716,24 +717,36 @@ fn unix_mode(meta: &Metadata) -> u32 {
 }
 
 fn mode_string(meta: &Metadata) -> String {
+    let ft = meta.file_type();
+    let first = if ft.is_dir() {
+        'd'
+    } else if ft.is_symlink() {
+        'l'
+    } else if ft.is_file() {
+        '-'
+    } else {
+        type_char(meta)
+    };
     let mode = unix_mode(meta);
     let mut s = String::with_capacity(10);
-    s.push(type_char(meta));
-    let rwx = |bits: u32, out: &mut String| {
+    s.push(first);
+    let rwx = |bits: u32, out: &mut String, special: bool, set_ch: char, clr_ch: char| {
         out.push(if bits & 0o4 != 0 { 'r' } else { '-' });
         out.push(if bits & 0o2 != 0 { 'w' } else { '-' });
-        out.push(if bits & 0o1 != 0 { 'x' } else { '-' });
+        if special {
+            out.push(if bits & 0o1 != 0 { set_ch } else { clr_ch });
+        } else {
+            out.push(if bits & 0o1 != 0 { 'x' } else { '-' });
+        }
     };
-    rwx((mode >> 6) & 7, &mut s);
-    rwx((mode >> 3) & 7, &mut s);
-    rwx(mode & 7, &mut s);
+    let setuid = mode & 0o4000 != 0;
+    let setgid = mode & 0o2000 != 0;
+    let sticky = mode & 0o1000 != 0;
+    rwx((mode >> 6) & 7, &mut s, setuid, 's', 'S');
+    rwx((mode >> 3) & 7, &mut s, setgid, 's', 'S');
+    rwx(mode & 7, &mut s, sticky, 't', 'T');
     s
 }
-
-fn char_len(s: &str) -> usize {
-    s.chars().count()
-}
-
 fn join_display(parent: &str, name: &str) -> String {
     if parent.ends_with('/') || (cfg!(windows) && parent.ends_with('\\')) {
         format!("{parent}{name}")
@@ -745,9 +758,128 @@ fn join_display(parent: &str, name: &str) -> String {
 struct Current {
     path: PathBuf,
     display: String,
+    /// Raw path bytes as they should be printed: on Unix this preserves
+    /// non-UTF-8 file names byte-for-byte; on Windows it equals `display`.
+    raw: Vec<u8>,
     depth: usize,
     lstat: Metadata,
     followed: RefCell<Option<Option<Metadata>>>,
+}
+
+/// Extract raw bytes of an `OsStr` (byte-exact on Unix, lossy UTF-8 elsewhere).
+fn os_bytes(s: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        s.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        s.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// Build an `OsString` from raw path bytes (byte-exact on Unix).
+fn os_from_raw(raw: &[u8]) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(raw.to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        OsString::from(String::from_utf8_lossy(raw).into_owned())
+    }
+}
+
+/// Join a parent raw path and a child file name into new raw path bytes.
+fn join_raw(parent: &[u8], name: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let nb = name.as_bytes();
+        let mut v = Vec::with_capacity(parent.len() + 1 + nb.len());
+        v.extend_from_slice(parent);
+        if !parent.ends_with(b"/") {
+            v.push(b'/');
+        }
+        v.extend_from_slice(nb);
+        v
+    }
+    #[cfg(not(unix))]
+    {
+        let mut v = String::from_utf8_lossy(parent).into_owned();
+        if !(v.ends_with('/') || v.ends_with('\\')) {
+            v.push(std::path::MAIN_SEPARATOR);
+        }
+        v.push_str(&name.to_string_lossy());
+        v.into_bytes()
+    }
+}
+
+fn is_path_sep(b: u8) -> bool {
+    b == b'/' || (cfg!(windows) && b == b'\\')
+}
+
+/// Basename of a raw path (bytes).
+fn raw_file_name(raw: &[u8]) -> &[u8] {
+    let mut end = raw.len();
+    while end > 1 && is_path_sep(raw[end - 1]) {
+        end -= 1;
+    }
+    match raw[..end].iter().rposition(|&b| is_path_sep(b)) {
+        Some(p) => &raw[p + 1..end],
+        None => &raw[..end],
+    }
+}
+
+/// Dirname of a raw path (bytes), `.` when there is no directory part.
+fn raw_parent(raw: &[u8]) -> &[u8] {
+    let fname = raw_file_name(raw);
+    if fname.len() == raw.len() {
+        return b".";
+    }
+    let mut end = raw.len() - fname.len();
+    while end > 1 && is_path_sep(raw[end - 1]) {
+        end -= 1;
+    }
+    if end == 0 {
+        b"/"
+    } else {
+        &raw[..end]
+    }
+}
+
+/// Strip the first matching starting-point prefix from a raw path (`%P`).
+fn strip_root_raw<'a>(raw: &'a [u8], roots: &[String]) -> &'a [u8] {
+    for r in roots {
+        let rb = r.as_bytes();
+        if raw.starts_with(rb) {
+            if raw.len() == rb.len() {
+                return b".";
+            }
+            let mut rest = &raw[rb.len()..];
+            while rest.first().is_some_and(|&b| is_path_sep(b)) {
+                rest = &rest[1..];
+            }
+            return rest;
+        }
+    }
+    raw
+}
+
+/// Real on-disk block count (512-byte units) from `st_blocks` on Unix;
+/// falls back to size-rounded-up blocks on other platforms.
+fn blocks_512(meta: &Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks()
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len().div_ceil(512)
+    }
 }
 
 impl Current {
@@ -1058,6 +1190,7 @@ fn walk_root(ctx: &Ctx, expr: &Expr, root: &str, follow_arg: bool) {
         expr,
         path,
         root.to_string(),
+        root.as_bytes().to_vec(),
         0,
         lstat,
         Some(m),
@@ -1084,6 +1217,7 @@ fn process(
     expr: &Expr,
     path: PathBuf,
     display: String,
+    raw: Vec<u8>,
     depth: usize,
     lstat: Metadata,
     descend_meta: Option<Metadata>,
@@ -1107,6 +1241,7 @@ fn process(
     *ctx.current.borrow_mut() = Some(Current {
         path: path.clone(),
         display: display.clone(),
+        raw: raw.clone(),
         depth,
         lstat: lstat.clone(),
         followed: RefCell::new(None),
@@ -1144,6 +1279,7 @@ fn process(
                     let name_str = name.to_string_lossy();
                     let child_path = entry.path();
                     let child_display = join_display(&display, &name_str);
+                    let child_raw = join_raw(&raw, &name);
                     let child_lstat = match fs::symlink_metadata(&child_path) {
                         Ok(m) => m,
                         Err(e) => {
@@ -1159,6 +1295,7 @@ fn process(
                         expr,
                         child_path,
                         child_display,
+                        child_raw,
                         depth + 1,
                         child_lstat,
                         child_descend,
@@ -1179,6 +1316,7 @@ fn process(
         *ctx.current.borrow_mut() = Some(Current {
             path,
             display,
+            raw,
             depth,
             lstat,
             followed: RefCell::new(None),
@@ -1435,30 +1573,30 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
             }
         }
         Leaf::Print { nul } => {
-            let mut bytes = cur.display.as_bytes().to_vec();
+            let mut bytes = cur.raw.clone();
             bytes.push(if *nul { 0 } else { b'\n' });
             ctx.write_out(&bytes);
             true
         }
         Leaf::Printf(fmt) => {
-            let s = format_entry(fmt, ctx, cur);
-            ctx.write_out(s.as_bytes());
+            let bytes = format_entry(fmt, ctx, cur);
+            ctx.write_out(&bytes);
             true
         }
         Leaf::Fprint { file, nul } => {
-            let mut bytes = cur.display.as_bytes().to_vec();
+            let mut bytes = cur.raw.clone();
             bytes.push(if *nul { 0 } else { b'\n' });
             ctx.write_file(file, &bytes);
             true
         }
         Leaf::Fprintf { file, format } => {
-            let s = format_entry(format, ctx, cur);
-            ctx.write_file(file, s.as_bytes());
+            let bytes = format_entry(format, ctx, cur);
+            ctx.write_file(file, &bytes);
             true
         }
         Leaf::Ls => {
-            let s = format_ls(ctx, cur);
-            ctx.write_out(s.as_bytes());
+            let bytes = format_ls(ctx, cur);
+            ctx.write_out(&bytes);
             true
         }
         Leaf::Delete => {
@@ -1508,7 +1646,7 @@ fn secs_between(earlier: SystemTime, later: SystemTime) -> i128 {
 
 fn eval_exec(act: &ExecAction, ctx: &Ctx, cur: &Current) -> bool {
     if act.plus {
-        let target = if act.dir {
+        let target: OsString = if act.dir {
             let parent = cur
                 .path
                 .parent()
@@ -1530,41 +1668,39 @@ fn eval_exec(act: &ExecAction, ctx: &Ctx, cur: &Current) -> bool {
             } else {
                 *cur_dir = Some(parent.clone());
             }
-            format!(
-                "./{}",
-                cur.path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            )
+            let mut v = b"./".to_vec();
+            if let Some(n) = cur.path.file_name() {
+                v.extend_from_slice(&os_bytes(n));
+            }
+            os_from_raw(&v)
         } else {
-            cur.display.clone()
+            os_from_raw(&cur.raw)
         };
         {
             let mut pending = act.pending.borrow_mut();
-            pending.push(target.clone());
             act.pending_bytes
                 .set(act.pending_bytes.get() + target.len() + 1);
+            pending.push(target);
         }
         if act.pending_bytes.get() > 100_000 {
             flush_exec(ctx, act);
         }
         true
     } else {
-        let mut args = Vec::with_capacity(act.template.len());
-        for t in &act.template {
-            if act.dir {
-                let base = cur
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let rep = format!("./{base}");
-                args.push(t.replace("{}", &rep));
-            } else {
-                args.push(t.replace("{}", &cur.display));
+        let dir_raw: Vec<u8> = if act.dir {
+            let mut v = b"./".to_vec();
+            if let Some(n) = cur.path.file_name() {
+                v.extend_from_slice(&os_bytes(n));
             }
-        }
+            v
+        } else {
+            cur.raw.clone()
+        };
+        let args: Vec<OsString> = act
+            .template
+            .iter()
+            .map(|t| subst_template(t, &dir_raw))
+            .collect();
         if act.ok && !confirm_ok(&args) {
             return false;
         }
@@ -1583,49 +1719,68 @@ fn eval_exec(act: &ExecAction, ctx: &Ctx, cur: &Current) -> bool {
             Ok(st) => st.success(),
             Err(e) => {
                 ctx.had_error.set(true);
-                let _ = writeln!(io::stderr(), "find: '{}': {e}", args[0]);
+                let _ = writeln!(io::stderr(), "find: '{}': {e}", args[0].to_string_lossy());
                 false
             }
         }
     }
 }
 
-fn confirm_ok(args: &[String]) -> bool {
-    let mut prompt = String::from("< ");
-    prompt.push_str(&args[0]);
-    for a in &args[1..] {
-        prompt.push(' ');
-        prompt.push_str(a);
+/// Replace every `{}` in a template argument with raw path bytes.
+fn subst_template(t: &str, raw: &[u8]) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let tb = t.as_bytes();
+        let mut out = Vec::with_capacity(tb.len() + raw.len());
+        let mut i = 0;
+        while i < tb.len() {
+            if tb[i] == b'{' && i + 1 < tb.len() && tb[i + 1] == b'}' {
+                out.extend_from_slice(raw);
+                i += 2;
+            } else {
+                out.push(tb[i]);
+                i += 1;
+            }
+        }
+        OsString::from_vec(out)
     }
-    prompt.push_str(" ... ");
-    prompt.push_str(&args[0]);
-    for a in &args[1..] {
-        prompt.push(' ');
-        prompt.push_str(a);
+    #[cfg(not(unix))]
+    {
+        let rep = String::from_utf8_lossy(raw);
+        OsString::from(t.replace("{}", &rep))
     }
-    prompt.push_str(" > ? ");
+}
+
+fn confirm_ok(args: &[OsString]) -> bool {
+    let rendered: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let line = rendered.join(" ");
+    let prompt = format!("< {line} ... {line} > ? ");
     let _ = write!(io::stderr(), "{prompt}");
     let _ = io::stderr().flush();
-    let mut line = String::new();
-    if io::stdin().lock().read_line(&mut line).is_err() {
+    let mut answer = String::new();
+    if io::stdin().lock().read_line(&mut answer).is_err() {
         return false;
     }
-    matches!(line.trim(), "y" | "Y")
+    matches!(answer.trim(), "y" | "Y")
 }
 
 pub fn flush_exec(ctx: &Ctx, act: &ExecAction) {
-    let pending: Vec<String> = std::mem::take(&mut *act.pending.borrow_mut());
+    let pending: Vec<OsString> = std::mem::take(&mut *act.pending.borrow_mut());
     if pending.is_empty() {
         *act.pending_dir.borrow_mut() = None;
         return;
     }
     act.pending_bytes.set(0);
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<OsString> = Vec::new();
     for t in &act.template {
         if t == "{}" {
             continue; // placeholder replaced by the batch below
         }
-        args.push(t.clone());
+        args.push(OsString::from(t));
     }
     args.extend(pending);
     if act.ok && !confirm_ok(&args) {
@@ -1645,7 +1800,7 @@ pub fn flush_exec(ctx: &Ctx, act: &ExecAction) {
         }
         Err(e) => {
             ctx.had_error.set(true);
-            let _ = writeln!(io::stderr(), "find: '{}': {e}", args[0]);
+            let _ = writeln!(io::stderr(), "find: '{}': {e}", args[0].to_string_lossy());
         }
     }
 }
@@ -1687,8 +1842,79 @@ fn system_time_parts(t: SystemTime) -> TmParts {
     }
 }
 
-fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> String {
-    let mut out = String::new();
+#[derive(Default, Clone, Copy)]
+struct FmtSpec {
+    left: bool,
+    zero: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    width: Option<usize>,
+    prec: Option<usize>,
+}
+
+/// Emit a string-ish field (`%p`, `%f`, `%M`, ...) with GNU printf-style
+/// precision (truncation) and width padding.
+fn push_string_field(out: &mut Vec<u8>, val: &[u8], spec: &FmtSpec) {
+    let val = match spec.prec {
+        Some(p) if val.len() > p => &val[..p],
+        _ => val,
+    };
+    let width = spec.width.unwrap_or(0);
+    let pad = width.saturating_sub(val.len());
+    if spec.left {
+        out.extend_from_slice(val);
+        out.extend(std::iter::repeat_n(b' ', pad));
+    } else {
+        out.extend(std::iter::repeat_n(b' ', pad));
+        out.extend_from_slice(val);
+    }
+}
+
+/// Emit an integer field with flags (`-`, `+`, space, `0`, `#`), width and precision.
+fn push_preformatted_num(out: &mut Vec<u8>, digits: &str, spec: &FmtSpec) {
+    let (neg, body_digits) = match digits.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, digits),
+    };
+    let sign: &str = if neg {
+        "-"
+    } else if spec.plus {
+        "+"
+    } else if spec.space {
+        " "
+    } else {
+        ""
+    };
+    let min_digits = spec.prec.unwrap_or(0);
+    let digits_padded = if body_digits.len() < min_digits {
+        format!(
+            "{}{}",
+            "0".repeat(min_digits - body_digits.len()),
+            body_digits
+        )
+    } else {
+        body_digits.to_string()
+    };
+    let width = spec.width.unwrap_or(0);
+    let pad = width.saturating_sub(sign.len() + digits_padded.len());
+    if spec.left {
+        out.extend_from_slice(sign.as_bytes());
+        out.extend_from_slice(digits_padded.as_bytes());
+        out.extend(std::iter::repeat_n(b' ', pad));
+    } else if spec.zero && spec.prec.is_none() {
+        out.extend_from_slice(sign.as_bytes());
+        out.extend(std::iter::repeat_n(b'0', pad));
+        out.extend_from_slice(digits_padded.as_bytes());
+    } else {
+        out.extend(std::iter::repeat_n(b' ', pad));
+        out.extend_from_slice(sign.as_bytes());
+        out.extend_from_slice(digits_padded.as_bytes());
+    }
+}
+
+fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
     let chars: Vec<char> = fmt.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -1699,15 +1925,15 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> String {
                 break;
             }
             match chars[i] {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                '0' => out.push('\0'),
-                'a' => out.push('\x07'),
-                'b' => out.push('\x08'),
-                'f' => out.push('\x0c'),
-                'v' => out.push('\x0b'),
-                '\\' => out.push('\\'),
+                'n' => out.push(b'\n'),
+                't' => out.push(b'\t'),
+                'r' => out.push(b'\r'),
+                '0' => out.push(0),
+                'a' => out.push(0x07),
+                'b' => out.push(0x08),
+                'f' => out.push(0x0c),
+                'v' => out.push(0x0b),
+                '\\' => out.push(b'\\'),
                 'c' => break,
                 d if ('0'..='7').contains(&d) => {
                     let mut val = d.to_digit(8).unwrap();
@@ -1718,19 +1944,22 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> String {
                         count += 1;
                     }
                     if let Some(ch) = char::from_u32(val) {
-                        out.push(ch);
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                     }
                 }
                 other => {
-                    out.push('\\');
-                    out.push(other);
+                    out.push(b'\\');
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
                 }
             }
             i += 1;
             continue;
         }
         if c != '%' {
-            out.push(c);
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
             i += 1;
             continue;
         }
@@ -1738,16 +1967,57 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> String {
         if i >= chars.len() {
             break;
         }
-        // Skip flags and field width.
-        while i < chars.len()
-            && (chars[i].is_ascii_digit()
-                || chars[i] == '-'
-                || chars[i] == '+'
-                || chars[i] == '#'
-                || chars[i] == '0'
-                || chars[i] == ' ')
-        {
+        // Parse flags, field width and precision: %[flags][width][.precision]d
+        let mut spec = FmtSpec::default();
+        loop {
+            match chars.get(i) {
+                Some('-') => {
+                    spec.left = true;
+                    i += 1;
+                }
+                Some('+') => {
+                    spec.plus = true;
+                    i += 1;
+                }
+                Some(' ') => {
+                    spec.space = true;
+                    i += 1;
+                }
+                Some('#') => {
+                    spec.alt = true;
+                    i += 1;
+                }
+                Some('0') => {
+                    spec.zero = true;
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        let mut width_digits = String::new();
+        while let Some(d) = chars.get(i) {
+            if d.is_ascii_digit() {
+                width_digits.push(*d);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !width_digits.is_empty() {
+            spec.width = width_digits.parse().ok();
+        }
+        if chars.get(i) == Some(&'.') {
             i += 1;
+            let mut prec_digits = String::new();
+            while let Some(d) = chars.get(i) {
+                if d.is_ascii_digit() {
+                    prec_digits.push(*d);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            spec.prec = Some(prec_digits.parse().unwrap_or(0));
         }
         if i >= chars.len() {
             break;
@@ -1755,84 +2025,72 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> String {
         let d = chars[i];
         let meta = cur.meta(&ctx.cfg);
         match d {
-            '%' => out.push('%'),
-            'p' => out.push_str(&cur.display),
-            'f' => out.push_str(
-                cur.path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .as_deref()
-                    .unwrap_or(&cur.display),
-            ),
-            'h' => {
-                let h = cur
-                    .path
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let h = if h.is_empty() { ".".to_string() } else { h };
-                out.push_str(&h);
+            '%' => out.push(b'%'),
+            'p' => push_string_field(&mut out, &cur.raw, &spec),
+            'f' => push_string_field(&mut out, raw_file_name(&cur.raw), &spec),
+            'h' => push_string_field(&mut out, raw_parent(&cur.raw), &spec),
+            'P' => push_string_field(&mut out, strip_root_raw(&cur.raw, &ctx.roots), &spec),
+            's' => push_preformatted_num(&mut out, &meta.len().to_string(), &spec),
+            'm' => {
+                let mode = unix_mode(&meta);
+                let mut oct = format!("{mode:o}");
+                if spec.alt && mode != 0 {
+                    oct.insert(0, '0');
+                }
+                push_preformatted_num(&mut out, &oct, &spec);
             }
-            'P' => {
-                let s = strip_root(&cur.display, &ctx.roots);
-                out.push_str(&s);
-            }
-            's' => out.push_str(&meta.len().to_string()),
-            'm' => out.push_str(&format!("{:o}", unix_mode(&meta))),
-            'M' => out.push_str(&mode_string(&meta)),
-            'y' => out.push(type_char(&meta)),
+            'M' => push_string_field(&mut out, mode_string(&meta).as_bytes(), &spec),
+            'y' => push_string_field(&mut out, &[type_char(&meta) as u8], &spec),
             'Y' => {
-                if cur.lstat.file_type().is_symlink() {
+                let ch = if cur.lstat.file_type().is_symlink() {
                     match fs::metadata(&cur.path) {
-                        Ok(m) => out.push(type_char(&m)),
-                        Err(_) => out.push('N'),
+                        Ok(m) => type_char(&m),
+                        Err(_) => 'N',
                     }
                 } else {
-                    out.push(type_char(&meta));
-                }
+                    type_char(&meta)
+                };
+                push_string_field(&mut out, &[ch as u8], &spec);
             }
             'l' => {
                 if cur.lstat.file_type().is_symlink() {
                     if let Ok(t) = fs::read_link(&cur.path) {
-                        out.push_str(&t.to_string_lossy());
+                        push_string_field(&mut out, &os_bytes(t.as_os_str()), &spec);
                     }
                 }
             }
-            'd' => out.push_str(&cur.depth.to_string()),
+            'd' => push_preformatted_num(&mut out, &cur.depth.to_string(), &spec),
             'i' => {
                 let (_, ino) = dev_ino(&meta);
-                out.push_str(&ino.to_string());
+                push_preformatted_num(&mut out, &ino.to_string(), &spec);
             }
             'n' => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
-                    out.push_str(&meta.nlink().to_string());
+                    push_preformatted_num(&mut out, &meta.nlink().to_string(), &spec);
                 }
                 #[cfg(not(unix))]
                 {
-                    out.push('1');
+                    let _ = &meta;
+                    push_preformatted_num(&mut out, "1", &spec);
                 }
             }
-            'b' | 'k' => {
-                let blocks = meta.len().div_ceil(512);
-                let v = if d == 'k' {
-                    meta.len().div_ceil(1024)
-                } else {
-                    blocks
-                };
-                out.push_str(&v.to_string());
+            'b' => push_preformatted_num(&mut out, &blocks_512(&meta).to_string(), &spec),
+            'k' => {
+                push_preformatted_num(&mut out, &blocks_512(&meta).div_ceil(2).to_string(), &spec)
             }
             'u' | 'g' => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
-                    out.push_str(&(if d == 'u' { meta.uid() } else { meta.gid() }).to_string());
+                    let v = if d == 'u' { meta.uid() } else { meta.gid() };
+                    push_preformatted_num(&mut out, &v.to_string(), &spec);
                 }
                 #[cfg(not(unix))]
                 {
                     let _ = &meta;
-                    out.push('0');
+                    push_preformatted_num(&mut out, "0", &spec);
                 }
             }
             'T' | 'A' | 'C' => {
@@ -1848,61 +2106,51 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> String {
                 let t = file_time(&meta, field).unwrap_or(UNIX_EPOCH);
                 let parts = system_time_parts(t);
                 let sub = chars[i];
-                match sub {
+                let val: Option<String> = match sub {
                     '@' => {
                         let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-                        out.push_str(&format!("{}.{:06}", dur.as_secs(), dur.subsec_micros()));
+                        Some(format!("{}.{:06}", dur.as_secs(), dur.subsec_micros()))
                     }
-                    'Y' => out.push_str(&format!("{:04}", parts.year)),
-                    'm' => out.push_str(&format!("{:02}", parts.month)),
-                    'd' => out.push_str(&format!("{:02}", parts.day)),
-                    'H' => out.push_str(&format!("{:02}", parts.hour)),
-                    'M' => out.push_str(&format!("{:02}", parts.minute)),
-                    'S' => out.push_str(&format!("{:02}", parts.second)),
-                    'a' => out.push_str(&weekday_abbr(parts.epoch)),
-                    'b' => out.push_str(&month_abbr(parts.month)),
-                    'j' => out.push_str(&format!(
+                    'Y' => Some(format!("{:04}", parts.year)),
+                    'm' => Some(format!("{:02}", parts.month)),
+                    'd' => Some(format!("{:02}", parts.day)),
+                    'H' => Some(format!("{:02}", parts.hour)),
+                    'M' => Some(format!("{:02}", parts.minute)),
+                    'S' => Some(format!("{:02}", parts.second)),
+                    'a' => Some(weekday_abbr(parts.epoch)),
+                    'b' => Some(month_abbr(parts.month)),
+                    'j' => Some(format!(
                         "{:03}",
                         day_of_year(parts.year, parts.month, parts.day)
                     )),
-                    'F' => out.push_str(&format!(
+                    'F' => Some(format!(
                         "{:04}-{:02}-{:02}",
                         parts.year, parts.month, parts.day
                     )),
-                    'T' => out.push_str(&format!(
+                    'T' => Some(format!(
                         "{:02}:{:02}:{:02}",
                         parts.hour, parts.minute, parts.second
                     )),
-                    other => {
-                        out.push('%');
-                        out.push(d);
-                        out.push(other);
+                    _ => None,
+                };
+                match val {
+                    Some(v) => push_string_field(&mut out, v.as_bytes(), &spec),
+                    None => {
+                        out.push(b'%');
+                        out.push(d as u8);
+                        out.push(sub as u8);
                     }
                 }
             }
             other => {
-                out.push('%');
-                out.push(other);
+                out.push(b'%');
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
             }
         }
         i += 1;
     }
     out
-}
-
-fn strip_root(display: &str, roots: &[String]) -> String {
-    for r in roots {
-        if let Some(rest) = display.strip_prefix(r.as_str()) {
-            let rest = rest
-                .trim_start_matches(std::path::MAIN_SEPARATOR)
-                .trim_start_matches('/');
-            if display.len() == r.len() {
-                return ".".to_string();
-            }
-            return rest.to_string();
-        }
-    }
-    display.to_string()
 }
 
 fn weekday_abbr(epoch_secs: i64) -> String {
@@ -1930,10 +2178,11 @@ fn day_of_year(year: i64, month: u32, day: u32) -> u32 {
         + if leap && month > 2 { 1 } else { 0 }
 }
 
-fn format_ls(ctx: &Ctx, cur: &Current) -> String {
+fn format_ls(ctx: &Ctx, cur: &Current) -> Vec<u8> {
     let meta = cur.meta(&ctx.cfg);
     let (_, ino) = dev_ino(&meta);
-    let blocks = meta.len().div_ceil(512);
+    // GNU `find -ls` reports disk usage in 1K blocks, derived from st_blocks.
+    let kblocks = blocks_512(&meta).div_ceil(2);
     let mt = meta.modified().ok().map(system_time_parts);
     let date = match mt {
         Some(p) => format!(
@@ -1956,10 +2205,10 @@ fn format_ls(ctx: &Ctx, cur: &Current) -> String {
             (0u32, 0u32)
         }
     };
-    let mut s = format!(
-        "{:>7} {:>6} {} {:>3} {:>5} {:>5} {:>8} {} {}",
+    let mut out = format!(
+        "{:>7} {:>6} {} {:>3} {:>5} {:>5} {:>8} {} ",
         ino,
-        blocks,
+        kblocks,
         mode_string(&meta),
         {
             #[cfg(unix)]
@@ -1976,17 +2225,17 @@ fn format_ls(ctx: &Ctx, cur: &Current) -> String {
         gid,
         meta.len(),
         date,
-        cur.display
-    );
+    )
+    .into_bytes();
+    out.extend_from_slice(&cur.raw);
     if cur.lstat.file_type().is_symlink() {
         if let Ok(t) = fs::read_link(&cur.path) {
-            s.push_str(" -> ");
-            s.push_str(&t.to_string_lossy());
+            out.extend_from_slice(b" -> ");
+            out.extend_from_slice(&os_bytes(t.as_os_str()));
         }
     }
-    s.push('\n');
-    let _ = char_len(&s);
-    s
+    out.push(b'\n');
+    out
 }
 
 #[cfg(test)]

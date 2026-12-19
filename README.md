@@ -7,7 +7,23 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
-- 42 automated tests (18 unit + 24 end-to-end CLI tests) + a differential test script against GNU findutils
+- Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion
+- 18 unit tests + 25–28 end-to-end CLI tests + a differential test script against GNU findutils
+
+## Prebuilt binaries
+
+Every `v*` tag triggers the **Release** workflow, which cross-builds and attaches binaries for:
+
+| Platform | Target triple |
+| --- | --- |
+| Linux x86_64 (glibc) | `x86_64-unknown-linux-gnu` |
+| Linux x86_64 (static musl) | `x86_64-unknown-linux-musl` |
+| Linux aarch64 | `aarch64-unknown-linux-gnu` |
+| macOS Apple Silicon | `aarch64-apple-darwin` |
+| macOS Intel | `x86_64-apple-darwin` |
+| Windows x86_64 | `x86_64-pc-windows-msvc` |
+
+Download the `.tar.gz` (Unix) or `.zip` (Windows) from the [Releases](https://github.com/gyy147852qq-boop/rust-findutils/releases) page; each archive contains the `find` and `xargs` binaries.
 
 ## Build & Install
 
@@ -70,9 +86,9 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | Action | Description |
 | --- | --- |
 | `-print` / `-print0` | Print path followed by newline / NUL (default action when no other action is given) |
-| `-printf FORMAT` | Formatted output: `%p %f %h %P %s %m %M %y %Y %l %d %i %n %u %g %b %k`, `%T@ %TY %Tm %Td %TH %TM %TS %Ta %Tb %Tj %TF %TT` (also `%A*`/`%C*`), escapes `\n \t \0 \xHH`/octal, `\c` |
+| `-printf FORMAT` | Formatted output: `%p %f %h %P %s %m %M %y %Y %l %d %i %n %u %g %b %k`, `%T@ %TY %Tm %Td %TH %TM %TS %Ta %Tb %Tj %TF %TT` (also `%A*`/`%C*`), escapes `\n \t \0 \xHH`/octal, `\c`; supports printf-style flags/width/precision such as `%10s`, `%-10f`, `%.3f`, `%06d`, `%+d`, `%#m` |
 | `-fprint FILE` / `-fprint0 FILE` / `-fprintf FILE FORMAT` | Write results to a file (truncated on first write) |
-| `-ls` | `ls -dils`-style listing |
+| `-ls` | `ls -dils`-style listing; on Unix the block count is the real allocated disk usage (`st_blocks`, shown in 1K units like GNU `find -ls`) |
 | `-delete` | Delete matched entries (implies `-depth`; non-empty directories are reported as errors) |
 | `-exec CMD ... \;` | Run command once per matched file, replacing every occurrence of `{}` |
 | `-exec CMD ... {} +` | Run command once with as many matched files as possible appended at `{}` (batched, ~100 KB cap) |
@@ -147,7 +163,7 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 18 unit tests + 24 CLI integration tests
+cargo test              # 18 unit tests + 25 CLI tests on Windows (28 on Unix)
 bash scripts/compare-gnu.sh   # differential test against GNU findutils (Linux/macOS/WSL/Git-Bash)
 ```
 
@@ -159,8 +175,9 @@ The differential script builds a fixture tree, runs the same command lines throu
 - `-user NAME` / `-group NAME` accept numeric ids only (no `getpwnam`/`getgrnam` in a zero-dependency build); `-nouser`/`-nogroup`/`-fstype` always return false.
 - `-perm` on Windows approximates mode bits from the read-only flag (files `444`/`666`, directories `777`).
 - `-daystart` truncates the current time to the UTC day boundary instead of local midnight.
-- `-printf` supports the common directives listed above; GNU's floating-point/scientific conversions, `%Z`, `%S` etc. are not implemented, and field widths are parsed but ignored.
-- `-ls` prints a simplified `ls -dils` line; block counts are computed from file size rather than allocated blocks.
+- `-printf` supports the common directives listed above; GNU's floating-point/scientific conversions, `%Z`, `%S` etc. are not implemented. Width/precision/flags follow C `printf` semantics for integer and string directives.
+- `-ls` prints a simplified `ls -dils` line (numeric uid/gid only, no owner/group names); block counts on Unix come from `st_blocks` (`%b` = 512-byte blocks, `%k` = 1K blocks), and fall back to size-rounded-up blocks on non-Unix platforms.
+- On Unix, `-print`, `-print0`, `-printf`, `-ls`, `-fprint*`, `-exec*` and `-delete` operate on raw path bytes, so non-UTF-8 file names survive round trips; pattern matching (`-name`, `-path`, `-regex`, ...) and ordering still use a lossy UTF-8 view, and non-UTF-8 *command-line arguments* (starting points, patterns) are converted lossily at startup.
 - `-fstype` and filesystem-type checks are not implemented (always false).
 - `-ok`/`-okdir`/`-p` read confirmation from the terminal (`/dev/tty` / `CONIN$`), falling back to "no" when unavailable.
 - `-execdir` does not perform GNU's `PATH` safety checks for relative `.` entries.
