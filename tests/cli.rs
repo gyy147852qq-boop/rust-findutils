@@ -1190,6 +1190,9 @@ fn find_perm_symbolic_modes() {
         ("a=r", false),
         ("/o+w", false),
         ("u+w", false),
+        ("u=rw,g=r,o=g", true), // o=g copies group's r bit -> 644
+        ("u=rw,g=u,o=u", false),
+        ("+u+w", false),
     ];
     for (mode, expected) in cases {
         let o = run_find(&[&t.s("f.bin"), "-perm", mode]);
@@ -1205,6 +1208,157 @@ fn find_perm_symbolic_modes() {
             String::from_utf8_lossy(&o.stdout)
         );
     }
+
+    // `X` behaves differently for directories: a=rX compiles to 0444 for
+    // regular files and 0555 for directories.
+    t.file("ro.bin", "r");
+    t.dir("rodir");
+    fs::set_permissions(t.path("ro.bin"), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(t.path("rodir"), fs::Permissions::from_mode(0o555)).unwrap();
+    let o = run_find(&[&t.s("ro.bin"), "-perm", "a=rX"]);
+    assert!(
+        o.status.success() && String::from_utf8_lossy(&o.stdout).contains("ro.bin"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = run_find(&[&t.s("rodir"), "-type", "d", "-perm", "a=rX"]);
+    assert!(
+        o.status.success() && String::from_utf8_lossy(&o.stdout).contains("rodir"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // GNU 4.9 rejects the obsolete +NUMERIC spelling.
+    let o = run_find(&[&t.s("f.bin"), "-perm", "+644"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("invalid mode"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    fs::set_permissions(t.path("rodir"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn find_fractional_time_predicates() {
+    use std::fs::FileTimes;
+    use std::time::{Duration, SystemTime};
+    let t = TempTree::new("frac-time");
+    t.file("two.dat", "x");
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(t.path("two.dat"))
+        .unwrap();
+    // 2 days + 30s: centered inside the -mmin exact-window boundaries
+    // (the exact window for N minutes is [60*(N-1), 60*N) seconds old).
+    let modified = SystemTime::now() - Duration::from_secs(2 * 86_400 + 30);
+    f.set_times(FileTimes::new().set_modified(modified))
+        .unwrap();
+    drop(f);
+    let cases = [
+        ("2", true),
+        ("1", false),
+        ("1.5", true),
+        ("+1", true),
+        ("+2", false),
+        ("+2.5", false),
+        ("-2", false),
+        ("-2.5", true),
+        ("-3", true),
+        ("2880.1", false), // -mmin exact window [(n-1)*60, n*60)
+        ("2880.9", true),  // -mmin
+        ("2881", true),    // -mmin
+        ("-2881", true),   // -mmin
+        ("+2881", false),  // -mmin
+    ];
+    for (spec, expected) in cases {
+        let flag = if spec.trim_start_matches(['+', '-']).parse::<f64>().unwrap() >= 100.0 {
+            "-mmin"
+        } else {
+            "-mtime"
+        };
+        let o = run_find(&[&t.s("two.dat"), flag, spec]);
+        assert!(
+            o.status.success(),
+            "spec={spec} stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).contains("two.dat"),
+            expected,
+            "flag={flag} spec={spec} stdout={}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+    }
+    // Non-numeric or non-finite values are rejected.
+    for spec in ["abc", "inf", "NaN"] {
+        let o = run_find(&[&t.s("two.dat"), "-mtime", spec]);
+        assert_eq!(o.status.code(), Some(1), "spec={spec}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn find_used_predicate() {
+    use std::fs::FileTimes;
+    use std::time::{Duration, SystemTime};
+    let t = TempTree::new("used");
+    t.file("future.dat", "x");
+    t.file("earlier.dat", "y");
+    let now = SystemTime::now();
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(t.path("future.dat"))
+        .unwrap();
+    // 2 days 6 hours ahead: comfortably inside GNU's exact-day window.
+    f.set_times(FileTimes::new().set_accessed(now + Duration::from_secs(54 * 3600)))
+        .unwrap();
+    drop(f);
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(t.path("earlier.dat"))
+        .unwrap();
+    f.set_times(FileTimes::new().set_accessed(now - Duration::from_secs(3600)))
+        .unwrap();
+    drop(f);
+    let future = t.s("future.dat");
+    let cases = [
+        ("3", true),
+        ("2", false),
+        ("1", false),
+        ("0", false),
+        ("+1", true),
+        ("+2", true),
+        ("+2.5", false),
+        ("-3", true),
+        ("-2", false),
+        ("-1", false),
+        ("2.5", true),
+        ("3.5", false),
+    ];
+    for (spec, expected) in cases {
+        let o = run_find(&[&future, "-used", spec]);
+        assert!(
+            o.status.success(),
+            "spec={spec} stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).contains("future.dat"),
+            expected,
+            "spec={spec} stdout={}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+    }
+    // atime older than ctime never matches any -used test.
+    for spec in ["0", "1", "-1", "+0"] {
+        let o = run_find(&[&t.s("earlier.dat"), "-used", spec]);
+        assert!(
+            !o.status.success() || !String::from_utf8_lossy(&o.stdout).contains("earlier.dat"),
+            "spec={spec}"
+        );
+    }
+    let o = run_find(&[&future, "-used", "nope"]);
+    assert_eq!(o.status.code(), Some(1));
 }
 
 #[test]
@@ -1269,4 +1423,73 @@ fn xargs_process_slot_var() {
     vals.sort();
     assert_eq!(slots, vec!["0", "1"]);
     assert_eq!(vals, vec!["a", "b"]);
+}
+
+#[test]
+fn xargs_clustered_options_and_conflicts() {
+    // -rn2 combines -r and attached -n2.
+    let mut args = s(&["-rn2"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b c d e\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a b", "c d", "e"]);
+
+    // -0rt combines -0, -r and -t; verbose trace plus echo output.
+    let mut args = s(&["-0rt"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"one\0two\0");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("one two"), "{text}");
+
+    // -I conflicts with -n/-L: the later option wins and a warning is issued.
+    let mut args = s(&["-I{}", "-n", "2"]);
+    args.extend(echo_cmd());
+    args.push("{}".into());
+    let o = run_xargs(&args, b"a b\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("mutually exclusive"), "stderr={err}");
+    // Later -n2 wins, so the literal `{}` remains an initial argument.
+    assert_eq!(out_lines(&o), vec!["{} a b"]);
+
+    let mut args = s(&["-n", "2", "-I{}"]);
+    args.extend(echo_cmd());
+    args.push("{}".into());
+    let o = run_xargs(&args, b"a b\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("mutually exclusive"), "stderr={err}");
+    assert_eq!(out_lines(&o), vec!["a b"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn xargs_open_tty_option() {
+    let args = s(&["-o", "echo", "ttyok"]);
+    let o = run_xargs(&args, b"ignored\n");
+    if o.status.success() {
+        assert!(String::from_utf8_lossy(&o.stdout).contains("ttyok"));
+    } else {
+        // Headless environments have no controlling terminal.
+        assert_eq!(o.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("/dev/tty"), "stderr={err}");
+    }
 }

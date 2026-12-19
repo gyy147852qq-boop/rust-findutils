@@ -56,6 +56,14 @@ printf 'ignored' > "$TMP/tree/target/t.txt"
 : > "$TMP/tree/new_b.dat"
 touch -t 202001020304.05 "$TMP/tree/old_a.dat" 2>/dev/null || true
 touch -t 202101020304.05 "$TMP/tree/new_b.dat" 2>/dev/null || true
+: > "$TMP/tree/two_days.dat"
+touch -d '2 days ago' "$TMP/tree/two_days.dat" 2>/dev/null || true
+: > "$TMP/tree/yesterday.dat"
+touch -d 'yesterday 12:00' "$TMP/tree/yesterday.dat" 2>/dev/null || true
+: > "$TMP/tree/used_future.dat"
+touch -a -d '+54 hours' "$TMP/tree/used_future.dat" 2>/dev/null || true
+: > "$TMP/tree/used_recent.dat"
+touch -a -t 202001020304.05 "$TMP/tree/used_recent.dat" 2>/dev/null || true
 ln -s a.txt "$TMP/tree/link_a" 2>/dev/null || true
 ln -s nowhere "$TMP/tree/broken" 2>/dev/null || true
 
@@ -115,8 +123,34 @@ compare "lname"                           "$T" -lname 'a.txt'
 compare "mtime 0"                         "$T" -name a.txt -mtime 0
 compare "mtime +1"                        "$T" -name a.txt -mtime +1
 compare "mmin -5"                         "$T" -name a.txt -mmin -5
+compare "mtime fractional"                "$T" -name two_days.dat -mtime 1.5
+compare "mtime fractional -2.5"           "$T" -name two_days.dat -mtime -2.5
+compare "mtime two_days +1"               "$T" -name two_days.dat -mtime +1
+compare "mmin fractional"                 "$T" -name two_days.dat -mmin 2880.5
+compare "daystart mtime 0"                "$T" -daystart -mtime 0
+compare "daystart mtime 1"                "$T" -daystart -mtime 1
+compare "daystart mmin 0"                 "$T" -daystart -mmin 0
+compare "used 2"                          "$T" -used 2
+compare "used 3"                          "$T" -used 3
+compare "used 1"                          "$T" -used 1
+compare "used +1"                         "$T" -used +1
+compare "used -3"                         "$T" -used -3
+compare "used 2.5"                        "$T" -used 2.5
+compare "used 0"                          "$T" -used 0
 compare "newer"                           "$T" -newer "$T/a.txt" -type f
 compare "perm -644"                       "$T" -name a.txt -perm -644
+compare "perm symbolic exact"             "$T" -name a.txt -perm u=rw,g=r,o=r
+compare "perm symbolic copy g"            "$T" -name a.txt -perm u=rw,g=r,o=g
+compare "perm symbolic copy u"            "$T" -perm u=rw,g=u,o=u
+compare "perm symbolic copy o"            "$T" -perm u=rw,o=u
+compare "perm symbolic a=rwxX"            "$T" -perm a=rwxX
+compare "perm symbolic a=rX"              "$T" -perm a=rX
+compare "perm symbolic /a=X"              "$T" -perm /a=X
+compare "perm symbolic -a=X"              "$T" -perm -a=X
+compare "perm symbolic +u+w"              "$T" -perm +u+w
+compare "perm symbolic +rw"               "$T" -perm +rw
+compare "perm symbolic -u+w"              "$T" -perm -u+w
+compare "perm symbolic multi op"          "$T" -perm u+r,g+w,o+x
 compare "uid"                             "$T" -uid "$(id -u)"
 compare "ls all"                           "$T" -ls
 compare "daystart mtime 0"                 "$T" -daystart -mtime 0
@@ -181,6 +215,7 @@ compare_xargs() {
   printf '%b' "$input" | "$GNU_XARGS" "$@" >"$CMP_TMP.gnu.out" 2>/dev/null; local g=$?
   printf '%b' "$input" | "$RF_XARGS" "$@" >"$CMP_TMP.rf.out" 2>/dev/null; local r=$?
   case "$desc" in
+    *slot*) sort -u "$CMP_TMP.gnu.out" -o "$CMP_TMP.gnu.out"; sort -u "$CMP_TMP.rf.out" -o "$CMP_TMP.rf.out" ;;
     *-P*) sort "$CMP_TMP.gnu.out" -o "$CMP_TMP.gnu.out"; sort "$CMP_TMP.rf.out" -o "$CMP_TMP.rf.out" ;;
   esac
   if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null && [ "$g" = "$r" ]; then
@@ -210,10 +245,33 @@ compare_xargs "-P 4 -n 2"           "0\n1\n2\n3\n4\n5\n" -P 4 -n 2 sh -c 'echo "
 compare_xargs "exit 123"            "a\n" false
 compare_xargs "exit 127"            "a\n" no-such-command-xyz
 compare_xargs "-s too small"        "a\nb\n" -s 4 -x printf '%s\n'
-compare_xargs "slot var -P 2"       "a\nb\n" -P 2 -n 1 --process-slot-var=SLOT sh -c 'echo "$SLOT:$1"' _
+# Print only the assigned slot: which item lands in which slot is scheduling-dependent.
+compare_xargs "slot var -P 2"       "a\nb\nc\n" -P 2 -n 1 --process-slot-var=SLOT sh -c 'echo "$SLOT"' _
 compare_xargs "-a - stdin"          "x y\n" -a - -n 1 echo
 compare_xargs "-d octal"            "a:b:" -d '\72' -n 1 echo
 compare_xargs "-P 0"                "1\n2\n3\n" -P 0 -n 1 echo
+compare_xargs "cluster -0rt"         "a\0b\0" -0rt echo
+compare_xargs "cluster -rn2"         "a b c d e\n" -rn2 echo
+compare_xargs "cluster -rn 2"        "a b c d e\n" -rn 2 echo
+compare_xargs "conflict -I then -n"  "a b\n" -I{} -n 2 echo {}
+compare_xargs "conflict -n then -I"  "a b\n" -n 2 -I{} echo {}
+compare_xargs "conflict -L then -I"  "a b\n" -L 1 -I{} echo {}
+compare_xargs "conflict -I then -L"  "a b\n" -I{} -L 1 echo {}
+compare_xargs "-I implies -x"        "abcdefgh\n" -I{} -s 6 echo {}
+
+# -o (--open-tty) needs a controlling terminal; exercise it under `script`
+# when available (util-linux, Linux CI).
+if [ "$(uname -s 2>/dev/null)" = "Linux" ] && command -v script >/dev/null 2>&1; then
+  tty_out_gnu="$(script -qec "printf 'a b\n' | '$GNU_XARGS' -o sh -c 'test -t 0 && echo tty-stdin'" /dev/null 2>/dev/null | tr -d '\r')"
+  tty_out_rf="$(script -qec "printf 'a b\n' | '$RF_XARGS' -o sh -c 'test -t 0 && echo tty-stdin'" /dev/null 2>/dev/null | tr -d '\r')"
+  if [ "$tty_out_gnu" = "$tty_out_rf" ] && [ "$tty_out_rf" = "tty-stdin" ]; then
+    PASS=$((PASS+1))
+    echo "PASS: xargs -o reopens /dev/tty on child stdin"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: xargs -o tty (gnu='$tty_out_gnu', rust='$tty_out_rf')"
+  fi
+fi
 
 echo
 echo "Total: $PASS passed, $FAIL failed"

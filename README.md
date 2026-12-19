@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion
-- 21 unit tests + 27–39 end-to-end CLI tests + a differential test script against GNU findutils (94 cases)
+- 23 unit tests + 29–43 end-to-end CLI tests + a differential test script against GNU findutils (129 cases)
 
 ## Prebuilt binaries
 
@@ -55,7 +55,7 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | `-xdev` / `-mount` | Do not descend into directories on other filesystems |
 | `-follow` | Deprecated form of `-L` |
 | `-ignore_readdir_race` | Do not report errors for files that vanish during traversal |
-| `-daystart` | Measure `-mtime`/`-atime`/`-ctime` from local midnight |
+| `-daystart` | Measure `-mtime`/`-atime`/`-ctime`/`-mmin`/`-amin`/`-cmin` from local midnight (GNU timestamp-window semantics) |
 | `-files0-from FILE` | Read NUL-separated starting points from `FILE` (`-` means stdin) |
 
 ### Tests (predicates)
@@ -68,15 +68,16 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | `-regex PATTERN` / `-iregex` | Whole-path regular expression match (ERE subset, see Limitations) |
 | `-type c` / `-xtype c` | File type: `f` file, `d` dir, `l` symlink, `b` block, `c` char, `p` FIFO, `s` socket, `D` door |
 | `-size [+-]N[cwbkMG]` | Size in bytes `c`, 2-byte words `w`, 512-byte blocks `b`, KiB `k`, MiB `M`, GiB `G` |
-| `-mtime N` / `-atime` / `-ctime` | Modification / access / status-change time in 24h periods (`+N`, `-N`, `N`) |
-| `-mmin N` / `-amin` / `-cmin` | Same, in minutes |
+| `-mtime N` / `-atime` / `-ctime` | Modification / access / status-change time in 24h periods (`+N`, `-N`, `N`); `N` may be fractional (e.g. `1.5`), following GNU's exact-timestamp window model |
+| `-mmin N` / `-amin` / `-cmin` | Same, in minutes; fractional values supported |
+| `-used N` | Access time relative to status-change time in 24h periods (`+N`, `-N`, `N`, fractional allowed); never matches when atime is older than ctime |
 | `-newer FILE` / `-anewer` / `-cnewer` | Modification / access / change time newer than `FILE`'s modification time (sub-second precision) |
 | `-newerXY REF` | X and Y are `a` (access), `m` (modify), `c` (change); `Y=t` parses `REF` as a date/time instead of a file. Supported date forms: `YYYY-MM-DD[( \|T)HH:MM[:SS[.frac]]][Z±HH[:MM]]`, `HH:MM[:SS]`, `@EPOCH[.frac]`, `now`/`today`/`yesterday`/`tomorrow`, `N seconds\|minutes\|hours\|days\|weeks\|months\|years ago` (see Limitations) |
 | `-uid N` / `-gid N` | Numeric owner / group id with comparison prefixes |
 | `-user NAME` / `-group NAME` | Match owner / group by name (from `/etc/passwd` / `/etc/group`) or numeric id; unknown names are an error |
 | `-nouser` / `-nogroup` | True when the file's uid / gid has no entry in `/etc/passwd` / `/etc/group` |
 | `-fstype TYPE` | Match the filesystem type of the file (Linux: from `/proc/self/mountinfo`; `unknown` when not listed) |
-| `-perm [-/]MODE` | Permission bits: octal (`644`) or symbolic (`u=rw,g=r,o=r`, `-u+w`, `/g+w`, `a=r`, `u+s`, `+t`); `-MODE` all bits set, `/MODE` any bit set |
+| `-perm [-/]MODE` | Permission bits: octal (`644`) or symbolic (`u=rw,g=r,o=r`, `-u+w`, `/g+w`, `a=r`, `u+s`, `+t`, multiple ops per clause, class copies such as `u=rw,g=r,o=g` and `u=rw,g=u`, directory-aware `X`); `-MODE` all bits set, `/MODE` any bit set; the obsolete `+MODE` spelling is rejected as in GNU findutils 4.9 |
 | `-links [+-]N` | Hard link count (Unix) |
 | `-inum [+-]N` / `-samefile FILE` | Inode number / same inode (Unix) |
 | `-readable` / `-writable` / `-executable` | Permission checks |
@@ -123,6 +124,7 @@ xargs [OPTION]... COMMAND [INITIAL-ARGS]...
 | `-n N`, `--max-args=N` | Use at most `N` arguments per command |
 | `-P N`, `--max-procs=N` | Run up to `N` processes in parallel (`0` = as many as possible) |
 | `--process-slot-var=NAME` | Set `NAME` in each child to a per-worker slot id (0, 1, ...) |
+| `-o`, `--open-tty` | Reopen stdin as `/dev/tty` (`CONIN$` on Windows) in the child command |
 | `-p`, `--interactive` | Prompt before running each command |
 | `-r`, `--no-run-if-empty` | Do not run the command if the input is empty |
 | `-s N`, `--max-chars=N` | Limit the command line to `N` characters (default 128 KiB) |
@@ -130,7 +132,7 @@ xargs [OPTION]... COMMAND [INITIAL-ARGS]...
 | `-t`, `--verbose` | Print each command to stderr before running it |
 | `--show-limits`, `--help`, `--version` | Informational output |
 
-Default command is `echo`. Input tokenization follows GNU xargs: whitespace-separated, with single quotes, double quotes and backslash escapes; an unmatched quote is an error.
+Default command is `echo`. Input tokenization follows GNU xargs: whitespace-separated, with single quotes, double quotes and backslash escapes; an unmatched quote is an error. Short options may be clustered (`-0rt`, `-rn2`, `-I{}`). `-I`/`-i`, `-n` and `-L` are mutually exclusive: the last one given wins and a warning is printed to stderr; `-I` also implies `-x` (oversized argument lines are an error).
 
 ### Exit status
 
@@ -166,7 +168,7 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 21 unit tests + CLI tests: 27 on Windows, 36 on macOS, 39 on Linux
+cargo test              # 23 unit tests + CLI tests: 29 on Windows, 40 on macOS, 43 on Linux
 bash scripts/compare-gnu.sh   # differential test against GNU findutils (Linux/macOS/WSL/Git-Bash)
 ```
 
@@ -186,7 +188,8 @@ The differential script builds a fixture tree, runs the same command lines throu
 - `-ok`/`-okdir`/`-p` read confirmation from the terminal (`/dev/tty` / `CONIN$`), falling back to "no" when unavailable.
 - `-O` optimization levels and `-D` debug options are accepted and ignored.
 - xargs `-s` accounting is a byte-count approximation of GNU's `execvp` `ARG_MAX` accounting; it is deterministic but may split batches slightly differently.
-- `-newerBt` / birth-time predicates (`B`) and `-perm` symbolic forms that copy permissions between classes (`u=g`) are not supported.
+- xargs `-o` opens `/dev/tty` (`CONIN$` on Windows) in the child; when no controlling terminal is available it prints an error and exits 1 instead of aborting like GNU.
+- `-newerBt` / birth-time predicates (`B`) are not supported.
 
 ## License
 

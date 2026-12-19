@@ -141,7 +141,11 @@ pub enum Leaf {
         field: TimeField,
         minutes: bool,
         cmp: Cmp,
-        n: i64,
+        n: f64,
+    },
+    Used {
+        cmp: Cmp,
+        n: f64,
     },
     Newer {
         field: TimeField,
@@ -156,6 +160,7 @@ pub enum Leaf {
     Fstype(String),
     Perm {
         mode: u32,
+        mode_dir: u32,
         kind: PermKind,
     },
     Links(Cmp, i64),
@@ -437,9 +442,12 @@ impl ParserState {
                 let spec = self.take_arg(&tok)?;
                 let (cmp, rest) = parse_cmp_prefix(&spec)
                     .map_err(|e| format!("invalid argument `{spec}' to `{tok}': {e}"))?;
-                let n: i64 = rest
+                let n: f64 = rest
                     .parse()
                     .map_err(|_| format!("invalid argument `{spec}' to `{tok}'"))?;
+                if !n.is_finite() {
+                    return Err(format!("invalid argument `{spec}' to `{tok}'"));
+                }
                 let field = match tok.as_str() {
                     "-mtime" | "-mmin" => TimeField::Modify,
                     "-atime" | "-amin" => TimeField::Access,
@@ -451,6 +459,18 @@ impl ParserState {
                     cmp,
                     n,
                 }
+            }
+            "-used" => {
+                let spec = self.take_arg(&tok)?;
+                let (cmp, rest) = parse_cmp_prefix(&spec)
+                    .map_err(|e| format!("invalid argument `{spec}' to `-used': {e}"))?;
+                let n: f64 = rest
+                    .parse()
+                    .map_err(|_| format!("invalid argument `{spec}' to `-used'"))?;
+                if !n.is_finite() {
+                    return Err(format!("invalid argument `{spec}' to `-used'"));
+                }
+                Leaf::Used { cmp, n }
             }
             "-newer" | "-anewer" | "-cnewer" => {
                 let f = self.take_arg(&tok)?;
@@ -540,17 +560,29 @@ impl ParserState {
                     (PermKind::All, r)
                 } else if let Some(r) = spec.strip_prefix('/') {
                     (PermKind::Any, r)
-                } else if let Some(r) = spec.strip_prefix('+') {
-                    (PermKind::Any, r)
                 } else {
                     (PermKind::Exact, spec.as_str())
                 };
-                let mode = if !rest.is_empty() && rest.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-                    u32::from_str_radix(rest, 8).map_err(|_| format!("invalid mode `{spec}'"))?
+                // GNU rejects the obsolete `+NUMERIC` spelling.
+                if rest.starts_with('+')
+                    && rest.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+                {
+                    return Err(format!("invalid mode `{spec}'"));
+                }
+                let (mode, mode_dir) = if !rest.is_empty()
+                    && rest.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                {
+                    let m = u32::from_str_radix(rest, 8)
+                        .map_err(|_| format!("invalid mode `{spec}'"))?;
+                    (m, m)
                 } else {
-                    parse_symbolic_mode(rest).ok_or_else(|| format!("invalid mode `{spec}'"))?
+                    parse_symbolic_modes(rest).ok_or_else(|| format!("invalid mode `{spec}'"))?
                 };
-                Leaf::Perm { mode, kind }
+                Leaf::Perm {
+                    mode,
+                    mode_dir,
+                    kind,
+                }
             }
             "-links" => {
                 let spec = self.take_arg(&tok)?;
@@ -652,110 +684,200 @@ fn parse_cmp_prefix(s: &str) -> Result<(Cmp, &str), String> {
     }
 }
 
-/// Parse a symbolic chmod-style mode such as `u=rw,g=r`, `u+w`, `a=r`,
-/// `ugo+r`, `u+s`, `+t` into a permission bitset (as GNU `mode_compile` does
-/// for `-perm`). Returns `None` for malformed specifications.
-fn parse_symbolic_mode(spec: &str) -> Option<u32> {
-    if spec.is_empty() {
+// Flags for a compiled symbolic mode operation (mirrors gnulib modechange.c).
+const MC_ORDINARY: u8 = 0;
+const MC_COPY: u8 = 1;
+const MC_X_IF_ANY_X: u8 = 2;
+const CHMOD_MODE_BITS: u32 = 0o7777;
+const WHO_U: u32 = 0o4700; // setuid | rwx for user
+const WHO_G: u32 = 0o2070; // setgid | rwx for group
+const WHO_O: u32 = 0o1007; // sticky | rwx for other
+
+struct ModeChange {
+    op: u8,
+    flag: u8,
+    affected: u32,
+    value: u32,
+    mentioned: u32,
+}
+
+/// Compile a chmod-style symbolic mode (`u=rw,g=u`, `-u+w`, `/g+w`, `a+X`,
+/// `u+s`, `+t`, ...) the way GNU `mode_compile` does.
+fn compile_symbolic_mode(spec: &str) -> Option<Vec<ModeChange>> {
+    let b = spec.as_bytes();
+    if b.is_empty() {
         return None;
     }
-    let mut mode: u32 = 0;
-    for clause in spec.split(',') {
-        let b = clause.as_bytes();
-        if b.is_empty() {
-            return None;
-        }
-        let mut i = 0usize;
-        // who: u=1, g=2, o=4; no who means all.
-        let mut who: u8 = 0;
+    let mut changes = Vec::new();
+    let mut i = 0usize;
+    loop {
+        let mut affected: u32 = 0;
         while i < b.len() {
             match b[i] {
-                b'u' => who |= 1,
-                b'g' => who |= 2,
-                b'o' => who |= 4,
-                b'a' => who |= 7,
-                _ => break,
+                b'u' => affected |= WHO_U,
+                b'g' => affected |= WHO_G,
+                b'o' => affected |= WHO_O,
+                b'a' => affected |= CHMOD_MODE_BITS,
+                b'=' | b'+' | b'-' => break,
+                _ => return None,
             }
             i += 1;
         }
-        if who == 0 {
-            who = 7;
+        loop {
+            if i >= b.len() {
+                return None;
+            }
+            let op = b[i];
+            if !matches!(op, b'=' | b'+' | b'-') {
+                return None;
+            }
+            i += 1;
+            let mut value: u32 = 0;
+            let mentioned: u32;
+            let mut flag = MC_ORDINARY;
+            if i < b.len() && (b'0'..=b'7').contains(&b[i]) {
+                // Octal mode is only valid without a who list and must end
+                // the clause.
+                if affected != 0 {
+                    return None;
+                }
+                let mut oct: u32 = 0;
+                while i < b.len() && (b'0'..=b'7').contains(&b[i]) {
+                    oct = oct * 8 + (b[i] - b'0') as u32;
+                    if oct > CHMOD_MODE_BITS {
+                        return None;
+                    }
+                    i += 1;
+                }
+                if i < b.len() && b[i] != b',' {
+                    return None;
+                }
+                value = oct;
+                affected = CHMOD_MODE_BITS;
+                mentioned = CHMOD_MODE_BITS;
+            } else if i < b.len() && matches!(b[i], b'u' | b'g' | b'o') {
+                // Copy permissions from the named class.
+                value = match b[i] {
+                    b'u' => 0o700,
+                    b'g' => 0o070,
+                    _ => 0o007,
+                };
+                i += 1;
+                flag = MC_COPY;
+                mentioned = if affected != 0 {
+                    affected & value
+                } else {
+                    value
+                };
+            } else {
+                loop {
+                    if i >= b.len() {
+                        break;
+                    }
+                    match b[i] {
+                        b'r' => value |= 0o444,
+                        b'w' => value |= 0o222,
+                        b'x' => value |= 0o111,
+                        b'X' => flag = MC_X_IF_ANY_X,
+                        b's' => value |= 0o6000,
+                        b't' => value |= 0o1000,
+                        _ => break,
+                    }
+                    i += 1;
+                }
+                mentioned = if affected != 0 {
+                    affected & value
+                } else {
+                    value
+                };
+            }
+            changes.push(ModeChange {
+                op,
+                flag,
+                affected,
+                value,
+                mentioned,
+            });
+            if i >= b.len() || !matches!(b[i], b'=' | b'+' | b'-') {
+                break;
+            }
         }
         if i >= b.len() {
-            return None;
+            return Some(changes);
         }
-        let op = b[i];
-        if !matches!(op, b'+' | b'-' | b'=') {
+        if b[i] != b',' {
             return None;
         }
         i += 1;
-        // `u=` (empty permission list) is valid and clears the selected bits.
-        if i >= b.len() && op != b'=' {
+        if i >= b.len() {
             return None;
         }
-        let mut bits: u32 = 0;
-        for &p in &b[i..] {
-            match p {
-                b'r' => {
-                    if who & 1 != 0 {
-                        bits |= 0o400;
-                    }
-                    if who & 2 != 0 {
-                        bits |= 0o040;
-                    }
-                    if who & 4 != 0 {
-                        bits |= 0o004;
-                    }
+    }
+}
+
+/// Apply compiled changes to an all-zero base mode, like GNU `mode_adjust`
+/// does when compiling `-perm` (oldmode 0, umask 0). `dir` controls `X` and
+/// setuid/setgid handling.
+fn apply_symbolic_mode(changes: &[ModeChange], dir: bool) -> u32 {
+    let mut newmode: u32 = 0;
+    for ch in changes {
+        let omit_change = (if dir { 0o6000 } else { 0 }) & !ch.mentioned;
+        let mut value = ch.value;
+        match ch.flag {
+            MC_ORDINARY => {}
+            MC_COPY => {
+                value &= newmode;
+                let mut spread = value;
+                if value & 0o444 != 0 {
+                    spread |= 0o444;
                 }
-                b'w' => {
-                    if who & 1 != 0 {
-                        bits |= 0o200;
-                    }
-                    if who & 2 != 0 {
-                        bits |= 0o020;
-                    }
-                    if who & 4 != 0 {
-                        bits |= 0o002;
-                    }
+                if value & 0o222 != 0 {
+                    spread |= 0o222;
                 }
-                b'x' | b'X' => {
-                    if who & 1 != 0 {
-                        bits |= 0o100;
-                    }
-                    if who & 2 != 0 {
-                        bits |= 0o010;
-                    }
-                    if who & 4 != 0 {
-                        bits |= 0o001;
-                    }
+                if value & 0o111 != 0 {
+                    spread |= 0o111;
                 }
-                b's' => {
-                    if who & 1 != 0 {
-                        bits |= 0o4000;
-                    }
-                    if who & 2 != 0 {
-                        bits |= 0o2000;
-                    }
+                value = spread;
+            }
+            _ => {
+                // MC_X_IF_ANY_X (only remaining flag): add execute bits when
+                // the mode already has any, or the target is a directory.
+                if (newmode & 0o111) != 0 || dir {
+                    value |= 0o111;
                 }
-                b't' => {
-                    if who & 4 != 0 {
-                        bits |= 0o1000;
-                    }
-                }
-                _ => return None,
             }
         }
-        let mask: u32 = (if who & 1 != 0 { 0o700 } else { 0 })
-            | (if who & 2 != 0 { 0o070 } else { 0 })
-            | (if who & 4 != 0 { 0o007 } else { 0 });
-        match op {
-            b'+' => mode |= bits,
-            b'-' => mode &= !bits,
-            b'=' => mode = (mode & !mask) | bits,
-            _ => return None,
+        let effective = if ch.affected != 0 {
+            ch.affected
+        } else {
+            CHMOD_MODE_BITS
+        };
+        value &= effective & !omit_change;
+        match ch.op {
+            b'=' => {
+                let preserved = (if ch.affected != 0 {
+                    !ch.affected & CHMOD_MODE_BITS
+                } else {
+                    0
+                }) | omit_change;
+                newmode = ((newmode & preserved) | value) & CHMOD_MODE_BITS;
+            }
+            b'+' => newmode = (newmode | value) & CHMOD_MODE_BITS,
+            b'-' => newmode &= !value,
+            _ => {}
         }
     }
-    Some(mode)
+    newmode
+}
+
+/// Parse a symbolic mode for `-perm`. Returns `(non_dir_mask, dir_mask)` to
+/// mirror GNU's two `mode_adjust` calls (the `X` class differs for dirs).
+fn parse_symbolic_modes(spec: &str) -> Option<(u32, u32)> {
+    let changes = compile_symbolic_mode(spec)?;
+    Some((
+        apply_symbolic_mode(&changes, false),
+        apply_symbolic_mode(&changes, true),
+    ))
 }
 
 fn split_size_unit(rest: &str) -> Result<(&str, SizeUnit), String> {
@@ -1136,7 +1258,7 @@ Normal options (always true, specified before other expressions):
       --version -xdev -ignore_readdir_race -noignore_readdir_race
 
 Tests (N can be +N or -N or N):
-      -atime N -ctime N -mtime N -amin N -cmin N -mmin N
+      -atime N -ctime N -mtime N -amin N -cmin N -mmin N -used N
       -empty -executable -false -fstype TYPE -gid N -group NAME
       -ilname PATTERN -iname PATTERN -inum N -ipath PATTERN -iregex PATTERN
       -links N -lname PATTERN -name PATTERN -newer FILE -newerXY REF -nogroup
@@ -1599,12 +1721,48 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
                 Some(t) => t,
                 None => return false,
             };
-            let delta = secs_between(t, ctx.now);
-            let unit: i128 = if *minutes { 60 } else { 86400 };
-            // GNU divides with C integer truncation toward zero: with
-            // -daystart, a file modified later today yields 0, not -1.
-            let q = delta / unit;
-            cmp.apply(q, *n as i128)
+            let unit: f64 = if *minutes { 60.0 } else { 86_400.0 };
+            // GNU's cur_day_start is start_of_day - 1 day normally, or local
+            // midnight with -daystart; minute predicates add one day back.
+            let base_shift = match (ctx.cfg.daystart, *minutes) {
+                (false, false) => 86_400.0,
+                (false, true) => 0.0,
+                (true, false) => 0.0,
+                (true, true) => -86_400.0,
+            };
+            let delta = time_delta(t, ctx.now) + base_shift; // file time - reference base
+            let x = delta + *n * unit;
+            match cmp {
+                // Exact N: (N * unit, (N+1) * unit] from the base reference.
+                Cmp::Equal => x > 0.0 && x <= unit,
+                // +N: file timestamp before now - (N+1) * unit.
+                Cmp::Greater => x < 0.0,
+                // -N: GNU parse_time shifts day-based origins by DAYSECS-1.
+                Cmp::Less => {
+                    let adjust = if *minutes { 0.0 } else { 86_399.0 };
+                    x - adjust > 0.0
+                }
+            }
+        }
+        Leaf::Used { cmp, n } => {
+            let m = cur.meta(&ctx.cfg);
+            let (at, ct) = match (
+                file_time(&m, TimeField::Access),
+                file_time(&m, TimeField::Change),
+            ) {
+                (Some(a), Some(c)) => (a, c),
+                _ => return false,
+            };
+            if at < ct {
+                return false;
+            }
+            let diff = time_delta(at, ct); // atime - ctime, >= 0
+            let x = *n * 86_400.0 - diff;
+            match cmp {
+                Cmp::Equal => x > 0.0 && x <= 86_400.0,
+                Cmp::Greater => x < 0.0, // +N: diff > N days
+                Cmp::Less => x > 0.0,    // -N: diff < N days
+            }
         }
         Leaf::Newer { field, reference } => {
             let m = cur.meta(&ctx.cfg);
@@ -1699,13 +1857,18 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
             let m = cur.meta(&ctx.cfg);
             filesystem_type(&m).as_deref() == Some(ty.as_str())
         }
-        Leaf::Perm { mode, kind } => {
+        Leaf::Perm {
+            mode,
+            mode_dir,
+            kind,
+        } => {
             let m = cur.meta(&ctx.cfg);
             let fmode = unix_mode(&m);
+            let pm = if m.is_dir() { *mode_dir } else { *mode };
             match kind {
-                PermKind::Exact => fmode == *mode,
-                PermKind::All => (fmode & *mode) == *mode,
-                PermKind::Any => *mode == 0 || (fmode & *mode) != 0,
+                PermKind::Exact => (fmode & 0o7777) == pm,
+                PermKind::All => (fmode & pm) == pm,
+                PermKind::Any => pm == 0 || (fmode & pm) != 0,
             }
         }
         Leaf::Links(cmp, n) => {
@@ -1857,10 +2020,11 @@ fn type_matches(actual: char, wanted: char) -> bool {
     }
 }
 
-fn secs_between(earlier: SystemTime, later: SystemTime) -> i128 {
+/// Signed difference `later - earlier` in seconds, including sub-second part.
+fn time_delta(later: SystemTime, earlier: SystemTime) -> f64 {
     match later.duration_since(earlier) {
-        Ok(d) => d.as_secs() as i128,
-        Err(e) => -(e.duration().as_secs() as i128),
+        Ok(d) => d.as_secs_f64(),
+        Err(e) => -e.duration().as_secs_f64(),
     }
 }
 
@@ -3483,16 +3647,30 @@ mod tests {
 
     #[test]
     fn symbolic_perm_modes() {
-        assert_eq!(parse_symbolic_mode("u=rw"), Some(0o600));
-        assert_eq!(parse_symbolic_mode("u=rw,g=r,o=r"), Some(0o644));
-        assert_eq!(parse_symbolic_mode("a=r"), Some(0o444));
-        assert_eq!(parse_symbolic_mode("u+w"), Some(0o200));
-        assert_eq!(parse_symbolic_mode("go+x"), Some(0o011));
-        assert_eq!(parse_symbolic_mode("u+s"), Some(0o4000));
-        assert_eq!(parse_symbolic_mode("+t"), Some(0o1000));
-        assert_eq!(parse_symbolic_mode("u=rwx,g=rx,o="), Some(0o750));
-        assert!(parse_symbolic_mode("u+q").is_none());
-        assert!(parse_symbolic_mode("").is_none());
+        let same = |spec: &str| -> Option<u32> {
+            let (file, dir) = parse_symbolic_modes(spec)?;
+            assert_eq!(file, dir, "non-dir/dir masks differ for {spec}");
+            Some(file)
+        };
+        assert_eq!(same("u=rw"), Some(0o600));
+        assert_eq!(same("u=rw,g=r,o=r"), Some(0o644));
+        assert_eq!(same("a=r"), Some(0o444));
+        assert_eq!(same("u+w"), Some(0o200));
+        assert_eq!(same("go+x"), Some(0o011));
+        assert_eq!(same("u+s"), Some(0o4000));
+        assert_eq!(same("+t"), Some(0o1000));
+        assert_eq!(same("u=rwx,g=rx,o="), Some(0o750));
+        assert_eq!(same("u=rw,g=u,o=u"), Some(0o666));
+        assert_eq!(same("u=rw,o=u"), Some(0o606));
+        assert_eq!(same("u=rwx,g=rwX"), Some(0o770));
+        assert_eq!(same("a=rwxX"), Some(0o777));
+        assert_eq!(same("u=rw,g=o"), Some(0o600));
+        assert_eq!(same("u=g"), Some(0o000));
+        assert_eq!(parse_symbolic_modes("a=X"), Some((0o000, 0o111)));
+        assert_eq!(parse_symbolic_modes("u+X"), Some((0o000, 0o100)));
+        assert!(same("u+q").is_none());
+        assert!(same("").is_none());
+        assert!(same("u+,").is_none());
     }
 
     #[test]

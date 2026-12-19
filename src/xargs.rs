@@ -30,6 +30,7 @@ pub struct XargsOptions {
     pub input_file: Option<String>,
     pub slot_var: Option<String>,
     pub interactive: bool,
+    pub open_tty: bool,
     pub show_limits: bool,
     pub help: bool,
     pub version: bool,
@@ -52,6 +53,7 @@ impl Default for XargsOptions {
             input_file: None,
             slot_var: None,
             interactive: false,
+            open_tty: false,
             show_limits: false,
             help: false,
             version: false,
@@ -81,6 +83,7 @@ Run COMMAND with arguments read from standard input.
   -n N, --max-args=N         use at most N arguments per command
   -P N, --max-procs=N        run up to N processes at a time (0 = as many as possible)
       --process-slot-var=NAME  set environment variable NAME to a per-worker slot id
+  -o, --open-tty             reopen stdin as /dev/tty (or CONIN$) in the child
   -p, --interactive          prompt before running each command
   -r, --no-run-if-empty      do not run COMMAND if input is empty
   -s N, --max-chars=N        limit command line length to N characters
@@ -135,6 +138,56 @@ fn parse_delim(name: &str, val: &str) -> Result<u8, String> {
 }
 
 /// Parse command-line arguments into options + command vector.
+fn warn_exclusive(prev: &str, new: &str) {
+    eprintln!(
+        "xargs: warning: options {prev} and {new} are mutually exclusive, ignoring previous {prev} value"
+    );
+}
+
+fn set_replace(o: &mut XargsOptions, v: String) {
+    if o.max_args.is_some() {
+        warn_exclusive("--max-args", "--replace/-I/-i");
+        o.max_args = None;
+    }
+    if o.max_lines.is_some() {
+        warn_exclusive("--max-lines", "--replace/-I/-i");
+        o.max_lines = None;
+    }
+    o.replace_str = Some(v);
+}
+
+fn set_max_args(o: &mut XargsOptions, n: usize) -> Result<(), String> {
+    if n == 0 {
+        return Err("value 0 for -n is invalid".to_string());
+    }
+    if o.replace_str.is_some() {
+        warn_exclusive("--replace", "--max-args/-n");
+        o.replace_str = None;
+    }
+    if o.max_lines.is_some() {
+        warn_exclusive("--max-lines", "--max-args/-n");
+        o.max_lines = None;
+    }
+    o.max_args = Some(n);
+    Ok(())
+}
+
+fn set_max_lines(o: &mut XargsOptions, n: usize) -> Result<(), String> {
+    if n == 0 {
+        return Err("value 0 for -L is invalid".to_string());
+    }
+    if o.replace_str.is_some() {
+        warn_exclusive("--replace", "--max-lines/-L");
+        o.replace_str = None;
+    }
+    if o.max_args.is_some() {
+        warn_exclusive("--max-args", "--max-lines/-L");
+        o.max_args = None;
+    }
+    o.max_lines = Some(n);
+    Ok(())
+}
+
 pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String> {
     let mut o = XargsOptions::default();
     let mut cmd: Vec<String> = Vec::new();
@@ -159,6 +212,95 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
             i += 1;
             continue;
         }
+        // Clustered short options such as -0rt, -rn2, -I{} or -P0.
+        if !a.starts_with("--") && a.len() > 2 {
+            let bytes = a.as_bytes();
+            let mut j = 1usize;
+            while j < bytes.len() {
+                let c = bytes[j] as char;
+                let rest = &a[j + 1..];
+                match c {
+                    '0' => o.null = true,
+                    'r' => o.no_run_if_empty = true,
+                    't' => o.verbose = true,
+                    'x' => o.exit_if_size = true,
+                    'o' => o.open_tty = true,
+                    'p' => {
+                        o.interactive = true;
+                        o.verbose = true;
+                    }
+                    'e' => {
+                        if rest.is_empty() {
+                            o.eof_str = None;
+                        } else {
+                            o.eof_str = Some(rest.to_string());
+                            break;
+                        }
+                    }
+                    'i' => {
+                        let v = if rest.is_empty() {
+                            "{}".to_string()
+                        } else {
+                            rest.to_string()
+                        };
+                        set_replace(&mut o, v);
+                        break;
+                    }
+                    'a' | 'd' | 'E' | 'I' | 'l' | 'L' | 'n' | 'P' | 's' => {
+                        let v = if rest.is_empty() {
+                            i += 1;
+                            match args.get(i) {
+                                Some(v) => v.clone(),
+                                None => {
+                                    return Err(format!("option `-{c}' requires an argument"));
+                                }
+                            }
+                        } else {
+                            rest.to_string()
+                        };
+                        match c {
+                            'a' => o.input_file = Some(v),
+                            'd' => {
+                                o.delimiter = Some(parse_delim("-d", &v)?);
+                                o.null = o.delimiter == Some(0);
+                            }
+                            'E' => o.eof_str = if v.is_empty() { None } else { Some(v) },
+                            'I' => set_replace(&mut o, v),
+                            'l' => {
+                                let n = parse_usize("-l", &v)?;
+                                set_max_lines(&mut o, n)?;
+                            }
+                            'L' => {
+                                let n = parse_usize("-L", &v)?;
+                                set_max_lines(&mut o, n)?;
+                            }
+                            'n' => {
+                                let n = parse_usize("-n", &v)?;
+                                set_max_args(&mut o, n)?;
+                            }
+                            'P' => {
+                                let n = parse_usize("-P", &v)?;
+                                // GNU treats 0 as "as many processes as possible".
+                                o.max_procs = if n == 0 { usize::MAX } else { n };
+                            }
+                            's' => {
+                                let n = parse_usize("-s", &v)?;
+                                if n == 0 {
+                                    return Err("value 0 for -s is invalid".to_string());
+                                }
+                                o.max_chars = n;
+                            }
+                            _ => unreachable!(),
+                        }
+                        break;
+                    }
+                    _ => return Err(format!("unrecognized option `{a}'")),
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
         let need_next = |i: &mut usize, name: &str| -> Result<String, String> {
             *i += 1;
             args.get(*i)
@@ -174,6 +316,7 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
             "-r" | "--no-run-if-empty" => o.no_run_if_empty = true,
             "-t" | "--verbose" => o.verbose = true,
             "-x" | "--exit" => o.exit_if_size = true,
+            "-o" | "--open-tty" => o.open_tty = true,
             "-p" | "--interactive" => {
                 o.interactive = true;
                 o.verbose = true;
@@ -211,10 +354,7 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
                     None => need_next(&mut i, name)?,
                 };
                 let n = parse_usize(name, &v)?;
-                if n == 0 {
-                    return Err("value 0 for -n is invalid".to_string());
-                }
-                o.max_args = Some(n);
+                set_max_args(&mut o, n)?;
             }
             "-L" | "--max-lines" => {
                 let v = match attached {
@@ -222,20 +362,14 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
                     None => need_next(&mut i, name)?,
                 };
                 let n = parse_usize(name, &v)?;
-                if n == 0 {
-                    return Err("value 0 for -L is invalid".to_string());
-                }
-                o.max_lines = Some(n);
+                set_max_lines(&mut o, n)?;
             }
             "-l" => {
                 let v = attached
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "1".to_string());
                 let n = parse_usize(name, &v)?;
-                if n == 0 {
-                    return Err("value 0 for -l is invalid".to_string());
-                }
-                o.max_lines = Some(n);
+                set_max_lines(&mut o, n)?;
             }
             "-P" | "--max-procs" => {
                 let v = match attached {
@@ -275,45 +409,13 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
                     Some(v) => v.to_string(),
                     None => need_next(&mut i, name)?,
                 };
-                o.replace_str = Some(v);
+                set_replace(&mut o, v);
             }
             "-i" => {
                 let v = attached
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "{}".to_string());
-                o.replace_str = Some(v);
-            }
-            s if s.starts_with("-n") && s.len() > 2 => {
-                o.max_args = Some(parse_usize("-n", &s[2..])?);
-            }
-            s if s.starts_with("-L") && s.len() > 2 => {
-                o.max_lines = Some(parse_usize("-L", &s[2..])?);
-            }
-            s if s.starts_with("-I") && s.len() > 2 => {
-                o.replace_str = Some(s[2..].to_string());
-            }
-            s if s.starts_with("-i") && s.len() > 2 => {
-                o.replace_str = Some(s[2..].to_string());
-            }
-            s if s.starts_with("-P") && s.len() > 2 => {
-                let n = parse_usize("-P", &s[2..])?;
-                o.max_procs = if n == 0 { usize::MAX } else { n };
-            }
-            s if s.starts_with("-s") && s.len() > 2 => {
-                o.max_chars = parse_usize("-s", &s[2..])?;
-                if o.max_chars == 0 {
-                    return Err("value 0 for -s is invalid".to_string());
-                }
-            }
-            s if s.starts_with("-d") && s.len() > 2 => {
-                o.delimiter = Some(parse_delim("-d", &s[2..])?);
-                o.null = o.delimiter == Some(0);
-            }
-            s if s.starts_with("-e") && s.len() > 2 => {
-                o.eof_str = Some(s[2..].to_string());
-            }
-            s if s.starts_with("-E") && s.len() > 2 => {
-                o.eof_str = Some(s[2..].to_string());
+                set_replace(&mut o, v);
             }
             other => return Err(format!("unrecognized option `{other}'")),
         }
@@ -583,11 +685,12 @@ fn normalize_exit(code: i32) -> i32 {
 
 fn exit_rank(code: i32) -> u8 {
     match code {
-        124 => 5,
-        127 => 4,
-        126 => 3,
-        125 => 2,
-        123 => 1,
+        124 => 6,
+        127 => 5,
+        126 => 4,
+        125 => 3,
+        123 => 2,
+        1 => 1,
         _ => 0,
     }
 }
@@ -639,7 +742,21 @@ fn run_one(args: &[String], opts: &XargsOptions, slot: usize) -> i32 {
         return 0;
     }
     let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..]).stdin(Stdio::null());
+    cmd.args(&args[1..]);
+    if opts.open_tty {
+        let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
+        match File::open(tty) {
+            Ok(f) => {
+                cmd.stdin(Stdio::from(f));
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "xargs: {tty}: {e}");
+                return 1;
+            }
+        }
+    } else {
+        cmd.stdin(Stdio::null());
+    }
     if let Some(var) = &opts.slot_var {
         cmd.env(var, slot.to_string());
     }
@@ -917,7 +1034,8 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         let (o, cmd) = parse_args(&args).unwrap();
-        assert_eq!(o.max_args, Some(2));
+        // Last of -n/-I wins: -I{} clears the earlier -n2.
+        assert_eq!(o.max_args, None);
         assert_eq!(o.max_procs, 3);
         assert_eq!(o.replace_str.as_deref(), Some("{}"));
         assert_eq!(cmd, vec!["echo", "hi"]);
@@ -939,5 +1057,57 @@ mod tests {
         let (o, _) = parse_args(&args).unwrap();
         assert_eq!(o.max_procs, usize::MAX);
         assert_eq!(o.slot_var.as_deref(), Some("SLOT"));
+    }
+
+    #[test]
+    fn clustered_short_options_and_open_tty() {
+        let args: Vec<String> = ["-0rt", "-n2", "echo"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (o, cmd) = parse_args(&args).unwrap();
+        assert!(o.null && o.no_run_if_empty && o.verbose);
+        assert_eq!(o.max_args, Some(2));
+        assert_eq!(cmd, vec!["echo"]);
+
+        let args: Vec<String> = ["-rn", "3", "echo"].iter().map(|s| s.to_string()).collect();
+        let (o, _) = parse_args(&args).unwrap();
+        assert!(o.no_run_if_empty);
+        assert_eq!(o.max_args, Some(3));
+
+        let args: Vec<String> = ["-o", "echo"].iter().map(|s| s.to_string()).collect();
+        let (o, _) = parse_args(&args).unwrap();
+        assert!(o.open_tty);
+
+        let args: Vec<String> = ["-rn2", "-o", "echo"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (o, _) = parse_args(&args).unwrap();
+        assert!(o.open_tty && o.no_run_if_empty);
+        assert_eq!(o.max_args, Some(2));
+    }
+
+    #[test]
+    fn mutually_exclusive_limits_last_wins() {
+        let parse = |v: &[&str]| {
+            let a: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            parse_args(&a).unwrap().0
+        };
+        let o = parse(&["-I{}", "-n", "2", "echo"]);
+        assert_eq!(o.replace_str, None);
+        assert_eq!(o.max_args, Some(2));
+        let o = parse(&["-n", "2", "-I{}", "echo"]);
+        assert_eq!(o.max_args, None);
+        assert_eq!(o.replace_str.as_deref(), Some("{}"));
+        let o = parse(&["-I{}", "-L2", "echo"]);
+        assert_eq!(o.replace_str, None);
+        assert_eq!(o.max_lines, Some(2));
+        let o = parse(&["-L2", "-I{}", "echo"]);
+        assert_eq!(o.max_lines, None);
+        assert_eq!(o.replace_str.as_deref(), Some("{}"));
+        let o = parse(&["-L2", "-n1", "echo"]);
+        assert_eq!(o.max_lines, None);
+        assert_eq!(o.max_args, Some(1));
     }
 }
