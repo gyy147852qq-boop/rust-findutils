@@ -972,6 +972,38 @@ impl Ctx {
 }
 
 /// Entry point for the `find` binary. Returns the process exit code.
+const USAGE: &str = "\
+Usage: find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
+
+Default path is the current directory; default expression is -print.
+Expression may consist of: operators, options, tests, and actions.
+
+Operators (decreasing precedence; -and is implicit where no others are given):
+      ( EXPR )   ! EXPR   -not EXPR   EXPR1 -a EXPR2   EXPR1 -and EXPR2
+      EXPR1 -o EXPR2   EXPR1 -or EXPR2   EXPR1 , EXPR2
+
+Positional options (always true): -daystart -follow -regextype
+
+Normal options (always true, specified before other expressions):
+      -depth --help -maxdepth LEVELS -mindepth LEVELS -mount -noleaf
+      --version -xdev -ignore_readdir_race -noignore_readdir_race
+
+Tests (N can be +N or -N or N):
+      -atime N -ctime N -mtime N -amin N -cmin N -mmin N
+      -empty -executable -false -fstype TYPE -gid N -group NAME
+      -ilname PATTERN -iname PATTERN -inum N -ipath PATTERN -iregex PATTERN
+      -links N -lname PATTERN -name PATTERN -newer FILE -nogroup -nouser
+      -path PATTERN -perm [-/]MODE -readable -regex PATTERN -samefile FILE
+      -size N[cwbkMG] -true -type [bcdpflsD] -uid N -user NAME -writable
+
+Actions:
+      -delete -exec COMMAND ; -exec COMMAND {} + -execdir COMMAND ;
+      -execdir COMMAND {} + -fls FILE -fprint FILE -fprint0 FILE
+      -fprintf FILE FORMAT -ls -ok COMMAND ; -okdir COMMAND ;
+      -print -print0 -printf FORMAT -prune -quit
+
+Exit status: 0 success; 1 an error occurred.";
+
 pub fn run(args: Vec<String>) -> i32 {
     let posixly_correct = std::env::var_os("POSIXLY_CORRECT").is_some();
     let mut cfg = FindConfig {
@@ -984,6 +1016,14 @@ pub fn run(args: Vec<String>) -> i32 {
     while i < args.len() {
         let a = &args[i];
         match a.as_str() {
+            "--version" => {
+                println!("find (rust-findutils) {}", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
+            "--help" => {
+                println!("{USAGE}");
+                return 0;
+            }
             "-H" => {
                 cfg.follow = Follow::Args;
                 i += 1;

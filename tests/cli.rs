@@ -809,3 +809,18 @@ fn find_ls_and_printf_disk_blocks_match_stat() {
         "expected 1K block count {kblocks} in -ls output: {text}"
     );
 }
+
+#[test]
+fn find_help_and_version() {
+    let o = run_find(&["--version"]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("rust-findutils"), "{text}");
+    assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+
+    let o = run_find(&["--help"]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("Usage: find"), "{text}");
+    assert!(text.contains("-printf"), "{text}");
+}

@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion
-- 18 unit tests + 25–29 end-to-end CLI tests + a differential test script against GNU findutils
+- 18 unit tests + 26–30 end-to-end CLI tests + a differential test script against GNU findutils
 
 ## Prebuilt binaries
 
@@ -23,7 +23,7 @@ Every `v*` tag triggers the **Release** workflow, which cross-builds and attache
 | macOS Intel | `x86_64-apple-darwin` |
 | Windows x86_64 | `x86_64-pc-windows-msvc` |
 
-Download the `.tar.gz` (Unix) or `.zip` (Windows) from the [Releases](https://github.com/gyy147852qq-boop/rust-findutils/releases) page; each archive contains the `find` and `xargs` binaries.
+Download the `.tar.gz` (Unix) or `.zip` (Windows) from the [Releases](https://github.com/gyy147852qq-boop/rust-findutils/releases) page; each archive contains the `find` and `xargs` binaries. The `x86_64-unknown-linux-gnu` build is produced on Ubuntu 24.04 and needs glibc ≥ 2.39; on older distributions use the static `x86_64-unknown-linux-musl` build.
 
 ## Build & Install
 
@@ -163,7 +163,7 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 18 unit tests + CLI tests: 25 on Windows, 28 on macOS, 29 on Linux
+cargo test              # 18 unit tests + CLI tests: 26 on Windows, 29 on macOS, 30 on Linux
 bash scripts/compare-gnu.sh   # differential test against GNU findutils (Linux/macOS/WSL/Git-Bash)
 ```
 
