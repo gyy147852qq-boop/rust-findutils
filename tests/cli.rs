@@ -836,54 +836,84 @@ fn id_output(flag: &str) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
+/// Find the account name for `id` in a colon-separated id database file.
+/// Returns `None` when the file is missing or has no entry with that id
+/// (e.g. macOS CI runners whose `id -un` account lives in OpenDirectory only).
+#[cfg(unix)]
+fn lookup_id_name(path: &str, want: u32) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() >= 3 && parts[2].parse::<u32>().ok() == Some(want) {
+            return Some(parts[0].to_string());
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
 #[test]
 fn find_user_and_group_names_resolve_against_id_database() {
-    let user = id_output("-un");
-    let uid = id_output("-u");
-    let group = id_output("-gn");
-    let gid = id_output("-g");
+    let uid: u32 = id_output("-u").parse().expect("numeric uid");
+    let gid: u32 = id_output("-g").parse().expect("numeric gid");
+    let user_name = lookup_id_name("/etc/passwd", uid);
+    let group_name = lookup_id_name("/etc/group", gid);
 
     let t = TempTree::new("ids");
     t.file("owned.txt", "x");
 
-    let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-user", &user]);
+    // Numeric uids always work, including GNU-style leading zeros.
+    let padded = format!("00{uid}");
+    let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-user", &padded]);
     assert!(
         o.status.success(),
         "stderr={}",
         String::from_utf8_lossy(&o.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&o.stdout).contains("owned.txt"),
-        "stdout={}",
-        String::from_utf8_lossy(&o.stdout)
-    );
+    assert!(String::from_utf8_lossy(&o.stdout).contains("owned.txt"));
 
-    // Leading-zero decimal uids are parsed as numbers, like GNU find.
-    let padded = format!("00{uid}");
-    let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-user", &padded]);
+    let o = run_find(&[
+        &t.root_s(),
+        "-name",
+        "owned.txt",
+        "-group",
+        &gid.to_string(),
+    ]);
     assert!(o.status.success());
     assert!(String::from_utf8_lossy(&o.stdout).contains("owned.txt"));
 
-    let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-group", &group]);
-    assert!(o.status.success());
-    assert!(String::from_utf8_lossy(&o.stdout).contains("owned.txt"));
+    if let Some(user) = &user_name {
+        let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-user", user]);
+        assert!(
+            o.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(String::from_utf8_lossy(&o.stdout).contains("owned.txt"));
+    }
+    if let Some(group) = &group_name {
+        let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-group", group]);
+        assert!(o.status.success());
+        assert!(String::from_utf8_lossy(&o.stdout).contains("owned.txt"));
+    }
 
-    // %u/%g print names, %U/%G print numbers.
+    // %u/%g print names when the id database knows the id, else the number.
+    let exp_u = user_name.clone().unwrap_or_else(|| uid.to_string());
+    let exp_g = group_name.clone().unwrap_or_else(|| gid.to_string());
     let o = run_find(&[&t.s("owned.txt"), "-printf", "%u|%g|%U|%G"]);
     assert!(o.status.success());
     assert_eq!(
         String::from_utf8_lossy(&o.stdout).trim_end(),
-        format!("{user}|{group}|{uid}|{gid}")
+        format!("{exp_u}|{exp_g}|{uid}|{gid}")
     );
 
-    // -ls shows owner and group names.
+    // -ls shows owner and group names when resolvable.
     let o = run_find(&[&t.s("owned.txt"), "-ls"]);
     assert!(o.status.success());
     let text = String::from_utf8_lossy(&o.stdout);
     let fields: Vec<&str> = text.split_whitespace().collect();
-    assert_eq!(fields.get(4).copied(), Some(user.as_str()), "{text}");
-    assert_eq!(fields.get(5).copied(), Some(group.as_str()), "{text}");
+    assert_eq!(fields.get(4).copied(), Some(exp_u.as_str()), "{text}");
+    assert_eq!(fields.get(5).copied(), Some(exp_g.as_str()), "{text}");
 
     // Unknown names are an error, as with GNU find.
     let o = run_find(&[&t.root_s(), "-user", "nosuchuserxyz"]);
@@ -898,10 +928,19 @@ fn find_user_and_group_names_resolve_against_id_database() {
     assert_eq!(o.status.code(), Some(1));
     assert!(o.stdout.is_empty());
 
-    // -nouser is the complement of the id database: a freshly created file is owned.
-    let o = run_find(&[&t.root_s(), "-nouser"]);
+    // -nouser/-nogroup are the exact complement of the id databases.
+    let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-nouser"]);
     assert!(o.status.success());
-    assert!(o.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).contains("owned.txt"),
+        user_name.is_none()
+    );
+    let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-nogroup"]);
+    assert!(o.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).contains("owned.txt"),
+        group_name.is_none()
+    );
 }
 
 #[cfg(unix)]

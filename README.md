@@ -173,7 +173,7 @@ The differential script builds a fixture tree, runs the same command lines throu
 ## Limitations / Differences from GNU findutils
 
 - `-regex` / `-iregex` use a built-in extended-regex subset (`. ^ $ * + ? | () [] [^] \d \w \s`), not the full Emacs regex syntax GNU find uses by default.
-- `-user NAME` / `-group NAME` and `-nouser` / `-nogroup` read `/etc/passwd` and `/etc/group` directly (no NSS/LDAP/AD lookup) in this zero-dependency build; on non-Unix platforms they never match.
+- `-user NAME` / `-group NAME` and `-nouser` / `-nogroup` read `/etc/passwd` and `/etc/group` directly (no NSS/LDAP/OpenDirectory lookup) in this zero-dependency build, so accounts that exist only in a directory service are not resolved; on non-Unix platforms they never match.
 - `-perm` on Windows approximates mode bits from the read-only flag (files `444`/`666`, directories `777`).
 - `-daystart` truncates the current time to the UTC day boundary instead of local midnight.
 - `-fstype` resolves the filesystem type on Linux via `/proc/self/mountinfo` (by device major:minor); other platforms, and devices not listed there, report `unknown`.
