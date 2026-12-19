@@ -604,13 +604,17 @@ fn xargs_parallel_runs_all_batches() {
         "stderr={}",
         String::from_utf8_lossy(&o.stderr)
     );
-    let got = sorted(out_lines(&o));
-    let expected = sorted(
-        (0..20)
-            .step_by(2)
-            .map(|i| format!("{i} {}", i + 1))
-            .collect(),
-    );
+    // Parallel child processes may interleave partial line writes on some
+    // platforms (e.g. macOS /bin/echo), so compare the multiset of arguments
+    // that reached the children rather than line boundaries.
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut got: Vec<String> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches('"').to_string())
+        .collect();
+    got.sort();
+    let mut expected: Vec<String> = (0..20).map(|i| i.to_string()).collect();
+    expected.sort();
     assert_eq!(got, expected);
 }
 
