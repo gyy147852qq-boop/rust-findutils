@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion
-- 18 unit tests + 25–28 end-to-end CLI tests + a differential test script against GNU findutils
+- 18 unit tests + 25–29 end-to-end CLI tests + a differential test script against GNU findutils
 
 ## Prebuilt binaries
 
@@ -163,7 +163,7 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 18 unit tests + 25 CLI tests on Windows (28 on Unix)
+cargo test              # 18 unit tests + CLI tests: 25 on Windows, 28 on macOS, 29 on Linux
 bash scripts/compare-gnu.sh   # differential test against GNU findutils (Linux/macOS/WSL/Git-Bash)
 ```
 

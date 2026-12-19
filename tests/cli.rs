@@ -711,7 +711,9 @@ fn find_printf_width_and_precision() {
     );
 }
 
-#[cfg(unix)]
+// Non-UTF-8 names can only be created on filesystems that accept raw bytes
+// (Linux); macOS APFS rejects invalid UTF-8 with EILSEQ.
+#[cfg(target_os = "linux")]
 #[test]
 fn find_preserves_non_utf8_file_names() {
     use std::ffi::OsString;

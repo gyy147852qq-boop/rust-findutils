@@ -54,7 +54,7 @@ jobs:
         shell: pwsh
         run: |
           cd target/${{ matrix.target }}/release
-          Compress-Archive -Path find.exe,xargs.exe -DestinationPath "rust-findutils-${{ matrix.target }}.zip"
+          Compress-Archive -Path find.exe,xargs.exe -DestinationPath "$env:GITHUB_WORKSPACE\rust-findutils-${{ matrix.target }}.zip"
 
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
