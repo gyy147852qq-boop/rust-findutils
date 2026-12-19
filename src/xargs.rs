@@ -65,6 +65,21 @@ impl Default for XargsOptions {
 pub struct Token {
     pub text: String,
     pub at_line_end: bool,
+    /// Whether this token ends a line that counts towards `-L`.
+    /// A physical line ending in blank characters is continued on the next
+    /// physical line by GNU xargs, so its trailing token does not count.
+    pub counts_line: bool,
+}
+
+static NUL_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn warn_nul_once() {
+    if !NUL_WARNED.swap(true, Ordering::Relaxed) {
+        let _ = writeln!(
+            io::stderr(),
+            "xargs: WARNING: a NUL character occurred in the input.  It cannot be passed through in the argument list.  Did you mean to use the --null option?"
+        );
+    }
 }
 
 const USAGE: &str = "\
@@ -426,141 +441,289 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
 
 /// Tokenize xargs input bytes according to the options.
 pub fn tokenize(input: &[u8], opts: &XargsOptions) -> Result<Vec<Token>, String> {
+    let (tokens, error) = tokenize_partial(input, opts);
+    match error {
+        Some(e) => Err(e),
+        None => Ok(tokens),
+    }
+}
+
+/// Tokenize while retaining tokens completed before a syntax error, so the
+/// caller can mimic GNU xargs executing them before dying.
+fn tokenize_partial(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<String>) {
     if opts.null || opts.delimiter.is_some() {
         let delim = opts.delimiter.unwrap_or(0);
+        let truncate_nul = delim != 0;
         let mut tokens = Vec::new();
         let mut start = 0usize;
         for (idx, &b) in input.iter().enumerate() {
             if b == delim {
                 tokens.push(Token {
-                    text: String::from_utf8_lossy(&input[start..idx]).into_owned(),
+                    text: slice_text(&input[start..idx], truncate_nul),
                     at_line_end: true,
+                    counts_line: true,
                 });
                 start = idx + 1;
             }
         }
         if start < input.len() {
             tokens.push(Token {
-                text: String::from_utf8_lossy(&input[start..]).into_owned(),
+                text: slice_text(&input[start..], truncate_nul),
                 at_line_end: true,
+                counts_line: true,
             });
         }
-        return Ok(apply_eof(tokens, opts));
+        return (tokens, None);
     }
+    if opts.replace_str.is_some() {
+        tokenize_replace(input, opts)
+    } else {
+        tokenize_default(input, opts)
+    }
+}
 
+fn token_matches_eof(tokens: &mut Vec<Token>, opts: &XargsOptions, token: Token) -> bool {
+    if opts.eof_str.as_deref() == Some(token.text.as_str()) {
+        return true;
+    }
+    tokens.push(token);
+    false
+}
+
+fn slice_text(raw: &[u8], truncate_nul: bool) -> String {
+    let end = if truncate_nul {
+        raw.iter().position(|&b| b == 0).unwrap_or(raw.len())
+    } else {
+        raw.len()
+    };
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+fn buf_text(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+fn is_c_blank(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokState {
+    Space,
+    Norm,
+    Quote(u8),
+    Backslash,
+}
+
+fn unmatched_quote_err(q: u8) -> String {
+    let kind = if q == b'"' { "double" } else { "single" };
+    format!(
+        "unmatched {kind} quote; by default quotes are special to xargs unless you use the -0 option"
+    )
+}
+
+fn tokenize_default(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<String>) {
     let mut tokens: Vec<Token> = Vec::new();
-    let mut cur = String::new();
-    let mut has_token = false;
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    let n = input.len();
-    let is_blank = |b: u8| b == b' ' || b == b'\t' || b == b'\r';
-    while i < n {
-        let b = input[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-                i += 1;
-            } else if q == b'"' && b == b'\\' {
-                if i + 1 < n {
-                    cur.push(input[i + 1] as char);
-                    i += 2;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut item_started = false;
+    let mut state = TokState::Space;
+    let mut last_c: Option<u8> = None;
+    let mut error: Option<String> = None;
+    let mut stopped = false;
+    'input: for &c in input {
+        let prev_c = last_c;
+        last_c = Some(c);
+        if state == TokState::Space {
+            if is_c_space(c) {
+                continue;
+            }
+            state = TokState::Norm;
+        }
+        match state {
+            TokState::Space => unreachable!(),
+            TokState::Norm => match c {
+                b'\n' => {
+                    if item_started {
+                        let counts_line = !prev_c.is_some_and(is_c_blank);
+                        let token = Token {
+                            text: buf_text(&buf),
+                            at_line_end: true,
+                            counts_line,
+                        };
+                        if token_matches_eof(&mut tokens, opts, token) {
+                            stopped = true;
+                            break 'input;
+                        }
+                        buf.clear();
+                        item_started = false;
+                    }
+                    state = TokState::Space;
+                    // A completed line starts a new read_line() call in GNU
+                    // xargs, which resets its previous-character tracker.
+                    last_c = None;
+                }
+                b' ' | b'\t' => {
+                    if item_started {
+                        let token = Token {
+                            text: buf_text(&buf),
+                            at_line_end: false,
+                            counts_line: false,
+                        };
+                        if token_matches_eof(&mut tokens, opts, token) {
+                            stopped = true;
+                            break 'input;
+                        }
+                        buf.clear();
+                        item_started = false;
+                    }
+                    state = TokState::Space;
+                }
+                b'\'' | b'"' => state = TokState::Quote(c),
+                b'\\' => state = TokState::Backslash,
+                0 => {
+                    warn_nul_once();
+                    item_started = true;
+                    buf.push(0);
+                }
+                _ => {
+                    item_started = true;
+                    buf.push(c);
+                }
+            },
+            TokState::Quote(q) => {
+                if c == b'\n' {
+                    error = Some(unmatched_quote_err(q));
+                    break;
+                }
+                if c == q {
+                    state = TokState::Norm;
+                    item_started = true;
                 } else {
-                    return Err("backslash at EOF".to_string());
+                    if c == 0 {
+                        warn_nul_once();
+                    }
+                    item_started = true;
+                    buf.push(c);
                 }
-            } else {
-                push_byte(&mut cur, b, input, &mut i);
             }
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            quote = Some(b);
-            has_token = true;
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            has_token = true;
-            if i + 1 < n {
-                cur.push(input[i + 1] as char);
-                i += 2;
-            } else {
-                return Err("backslash at EOF".to_string());
-            }
-            continue;
-        }
-        if is_blank(b) || b == b'\n' {
-            if has_token {
-                // A token ends here. Look ahead past blanks to see if the
-                // logical line ends at a newline.
-                let mut j = i;
-                while j < n && is_blank(input[j]) {
-                    j += 1;
+            TokState::Backslash => {
+                state = TokState::Norm;
+                if c == 0 {
+                    warn_nul_once();
                 }
-                let at_line_end = if j < n && input[j] == b'\n' {
-                    i = j + 1;
-                    true
-                } else {
-                    false
-                };
-                tokens.push(Token {
-                    text: std::mem::take(&mut cur),
-                    at_line_end,
-                });
-                has_token = false;
-                if !at_line_end {
-                    i += 1;
-                }
-            } else {
-                // Skip leading blanks / consecutive newlines.
-                i += 1;
+                item_started = true;
+                buf.push(c);
             }
-            continue;
         }
-        has_token = true;
-        push_byte(&mut cur, b, input, &mut i);
     }
-    if let Some(q) = quote {
-        let ch = q as char;
-        return Err(format!("unmatched {ch} quote; by default quotes are special to xargs unless you use the -0 option"));
+    if stopped {
+        return (tokens, None);
     }
-    if has_token {
+    if error.is_none() {
+        if let TokState::Quote(q) = state {
+            error = Some(unmatched_quote_err(q));
+        }
+    }
+    if error.is_none() && item_started {
         tokens.push(Token {
-            text: cur,
+            text: buf_text(&buf),
             at_line_end: true,
+            counts_line: true,
         });
     }
-    Ok(apply_eof(tokens, opts))
+    (tokens, error)
 }
 
-fn push_byte(cur: &mut String, b: u8, input: &[u8], i: &mut usize) {
-    // Decode UTF-8 sequences properly; invalid bytes become replacement chars.
-    if b < 0x80 {
-        cur.push(b as char);
-        *i += 1;
-    } else {
-        let len = if b >= 0xF0 {
-            4
-        } else if b >= 0xE0 {
-            3
-        } else if b >= 0xC0 {
-            2
-        } else {
-            1
-        };
-        let end = (*i + len).min(input.len());
-        cur.push_str(&String::from_utf8_lossy(&input[*i..end]));
-        *i = end;
-    }
-}
-
-fn apply_eof(mut tokens: Vec<Token>, opts: &XargsOptions) -> Vec<Token> {
-    if let Some(eof) = &opts.eof_str {
-        if let Some(pos) = tokens.iter().position(|t| &t.text == eof) {
-            tokens.truncate(pos);
+fn tokenize_replace(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<String>) {
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut line_started = false;
+    let mut state = TokState::Space;
+    let mut error: Option<String> = None;
+    let mut stopped = false;
+    'input: for &c in input {
+        if state == TokState::Space {
+            if is_c_space(c) {
+                continue;
+            }
+            state = TokState::Norm;
+        }
+        match state {
+            TokState::Space => unreachable!(),
+            TokState::Norm => match c {
+                b'\n' => {
+                    if line_started {
+                        let token = Token {
+                            text: buf_text(&buf),
+                            at_line_end: true,
+                            counts_line: true,
+                        };
+                        if token_matches_eof(&mut tokens, opts, token) {
+                            stopped = true;
+                            break 'input;
+                        }
+                        buf.clear();
+                        line_started = false;
+                    }
+                    state = TokState::Space;
+                }
+                b'\\' => state = TokState::Backslash,
+                b'\'' | b'"' => state = TokState::Quote(c),
+                _ => {
+                    if c == 0 {
+                        warn_nul_once();
+                    }
+                    line_started = true;
+                    buf.push(c);
+                }
+            },
+            TokState::Quote(q) => {
+                if c == b'\n' {
+                    error = Some(unmatched_quote_err(q));
+                    break;
+                }
+                if c == q {
+                    state = TokState::Norm;
+                    line_started = true;
+                } else {
+                    if c == 0 {
+                        warn_nul_once();
+                    }
+                    line_started = true;
+                    buf.push(c);
+                }
+            }
+            TokState::Backslash => {
+                state = TokState::Norm;
+                if c == 0 {
+                    warn_nul_once();
+                }
+                line_started = true;
+                buf.push(c);
+            }
         }
     }
-    tokens
+    if stopped {
+        return (tokens, None);
+    }
+    if error.is_none() {
+        if let TokState::Quote(q) = state {
+            error = Some(unmatched_quote_err(q));
+        }
+    }
+    if error.is_none() && line_started {
+        tokens.push(Token {
+            text: buf_text(&buf),
+            at_line_end: true,
+            counts_line: true,
+        });
+    }
+    (tokens, error)
 }
 
 fn arg_cost(s: &str) -> usize {
@@ -589,9 +752,8 @@ pub fn build_batches(
         if !cur.is_empty() {
             lines.push(cur);
         }
-        if lines.is_empty() && !opts.no_run_if_empty {
-            lines.push(Vec::new());
-        }
+        // GNU xargs -I does not execute the command at all when no
+        // non-blank input line was read (even without -r).
         for line in lines {
             let replacement = line.join(" ");
             let args: Vec<String> = base_args
@@ -612,6 +774,9 @@ pub fn build_batches(
 
     let max_args = opts.max_args;
     let max_lines = opts.max_lines;
+    // GNU implies -x when -L (or -I) is in effect; an explicit -x always
+    // sticks even if a later mutually exclusive option clears -L/-I.
+    let exit_if_size = opts.exit_if_size || opts.replace_str.is_some() || max_lines.is_some();
     let mut cur: Vec<String> = Vec::new();
     let mut cur_cost = base_cost;
     let mut cur_lines = 0usize;
@@ -635,8 +800,7 @@ pub fn build_batches(
         let would_exceed_lines = max_lines.is_some_and(|m| cur_lines >= m);
         let would_exceed_chars = cur_cost + cost > opts.max_chars;
         if would_exceed_args || would_exceed_lines || would_exceed_chars {
-            if opts.exit_if_size && would_exceed_chars && !would_exceed_args && !would_exceed_lines
-            {
+            if exit_if_size && would_exceed_chars && !would_exceed_args && !would_exceed_lines {
                 return Err(format!(
                     "argument line too long: cannot fit `{}' within -s {}",
                     t.text, opts.max_chars
@@ -652,7 +816,7 @@ pub fn build_batches(
         }
         cur.push(t.text.clone());
         cur_cost += cost;
-        if t.at_line_end {
+        if t.counts_line {
             cur_lines += 1;
         }
     }
@@ -888,6 +1052,12 @@ pub fn run(args: Vec<String>) -> i32 {
         println!("xargs (rust-findutils) {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
+    if opts.eof_str.is_some() && (opts.null || opts.delimiter.is_some()) {
+        let _ = writeln!(
+            io::stderr(),
+            "xargs: warning: the -E option has no effect if -0 or -d is used."
+        );
+    }
     if opts.show_limits {
         println!("Your environment variables suggest an upper system limit of -s about {DEFAULT_MAX_CHARS}.");
         println!("The -s option is currently set to {}.", opts.max_chars);
@@ -907,13 +1077,7 @@ pub fn run(args: Vec<String>) -> i32 {
         let _ = writeln!(io::stderr(), "xargs: failed to read input: {e}");
         return 1;
     }
-    let tokens = match tokenize(&input, &opts) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "xargs: {e}");
-            return 1;
-        }
-    };
+    let (tokens, token_error) = tokenize_partial(&input, &opts);
     let batches = match build_batches(&tokens, &opts, &base_args) {
         Ok(b) => b,
         Err(e) => {
@@ -921,10 +1085,18 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
-    if batches.is_empty() {
-        return 0;
+    let code = if batches.is_empty() || (token_error.is_some() && tokens.is_empty()) {
+        0
+    } else {
+        execute_batches(batches, &opts)
+    };
+    if let Some(e) = token_error {
+        // GNU xargs flushes completed arguments before reporting a syntax
+        // error and exits with status 1.
+        let _ = writeln!(io::stderr(), "xargs: {e}");
+        return 1;
     }
-    execute_batches(batches, &opts)
+    code
 }
 
 #[cfg(test)]
@@ -1109,5 +1281,150 @@ mod tests {
         let o = parse(&["-L2", "-n1", "echo"]);
         assert_eq!(o.max_lines, None);
         assert_eq!(o.max_args, Some(1));
+    }
+
+    #[test]
+    fn default_tokenization_gnu_corner_cases() {
+        let o = XargsOptions::default();
+        // NUL truncates the current item at output time but does not stop
+        // tokenizing later items on the same line.
+        assert_eq!(toks("a b\0c d\n", &o), vec!["a", "b", "d"]);
+        assert_eq!(toks("a b \0c\n", &o), vec!["a", "b", ""]);
+        assert_eq!(toks("\"q\0w\" x\n", &o), vec!["q", "x"]);
+        // Backslashes inside either quote style are literal in GNU xargs.
+        assert_eq!(toks("\"a\\ b\" 'c\\ d'\n", &o), vec!["a\\ b", "c\\ d"]);
+        // Backslash-newline embeds a newline in the argument.
+        assert_eq!(toks("a\\\nb\n", &o), vec!["a\nb"]);
+        // A trailing backslash at EOF is dropped without an error.
+        assert_eq!(toks("a\\", &o), vec!["a"]);
+        // CR is an ordinary character, not a separator.
+        assert_eq!(toks("a\r\n", &o), vec!["a\r"]);
+        // Nothing but the trailing backslash produces no token.
+        assert!(toks("\\", &o).is_empty());
+    }
+
+    #[test]
+    fn logical_line_counting_skips_trailing_blank_lines() {
+        let o = XargsOptions {
+            max_lines: Some(1),
+            ..Default::default()
+        };
+        let t = tokenize(b"a \nb\nc\n", &o).unwrap();
+        assert_eq!(
+            t.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert!(!t[0].at_line_end);
+        assert!(t[1].at_line_end && t[1].counts_line);
+        assert!(t[2].counts_line);
+        let b = build_batches(&t, &o, &["echo".to_string()]).unwrap();
+        assert_eq!(
+            b,
+            vec![
+                vec!["echo".to_string(), "a".to_string(), "b".to_string()],
+                vec!["echo".to_string(), "c".to_string()],
+            ]
+        );
+        // -L implies -x while active, but losing -L to a later -n clears
+        // the implicit -x (an explicit -x still sticks).
+        let o = XargsOptions {
+            max_args: Some(2),
+            max_chars: 12,
+            ..Default::default()
+        };
+        let t = tokenize(b"aaaaa b\n", &o).unwrap();
+        let b = build_batches(&t, &o, &["echo".to_string()]).unwrap();
+        assert_eq!(b.len(), 2);
+        let o = XargsOptions {
+            max_lines: Some(1),
+            max_chars: 12,
+            ..Default::default()
+        };
+        let t = tokenize(b"aaaaa b\n", &o).unwrap();
+        assert!(build_batches(&t, &o, &["echo".to_string()]).is_err());
+    }
+
+    #[test]
+    fn replace_tokenization_preserves_whitespace() {
+        let o = XargsOptions {
+            replace_str: Some("{}".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(toks("a   b\t c\n", &o), vec!["a   b\t c"]);
+        assert_eq!(toks("  lead  x  \n", &o), vec!["lead  x  "]);
+        assert_eq!(toks("a \"b c\" d\n", &o), vec!["a b c d"]);
+        assert_eq!(toks("a 'b c' d\n", &o), vec!["a b c d"]);
+        assert_eq!(toks("a \nb\nc\n", &o), vec!["a ", "b", "c"]);
+        assert_eq!(toks("a\0b\nc\n", &o), vec!["a", "c"]);
+        assert_eq!(toks("\"\"\nx\n", &o), vec!["", "x"]);
+        assert!(toks("", &o).is_empty());
+        assert!(toks("   \n\n", &o).is_empty());
+        assert!(toks("\\", &o).is_empty());
+        assert_eq!(toks("a\\\nb\n", &o), vec!["a\nb"]);
+        let empty = build_batches(&[], &o, &["echo".to_string()]).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn delimiter_mode_truncates_embedded_nul_without_warning() {
+        let o = XargsOptions {
+            delimiter: Some(b':'),
+            ..Default::default()
+        };
+        assert_eq!(toks("a\0b:c\n", &o), vec!["a", "c\n"]);
+        let o = XargsOptions {
+            null: true,
+            eof_str: Some("STOP".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(toks("a\0STOP\0b\0", &o), vec!["a", "STOP", "b"]);
+    }
+
+    #[test]
+    fn syntax_error_keeps_completed_tokens_and_gnu_wording() {
+        let o = XargsOptions::default();
+        let (t, err) = tokenize_partial(b"a b \"c\n", &o);
+        assert_eq!(
+            t.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            err.as_deref(),
+            Some(
+                "unmatched double quote; by default quotes are special to xargs unless you use the -0 option"
+            )
+        );
+        let (t, err) = tokenize_partial(b"a 'b\n", &o);
+        assert_eq!(
+            t.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(),
+            vec!["a"]
+        );
+        assert!(err.unwrap().starts_with("unmatched single quote"));
+        let o = XargsOptions {
+            replace_str: Some("{}".to_string()),
+            ..Default::default()
+        };
+        let (t, err) = tokenize_partial(b"good\nbad \"q\n", &o);
+        assert_eq!(
+            t.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(),
+            vec!["good"]
+        );
+        assert!(err.is_some());
+    }
+
+    #[test]
+    fn eof_string_stops_before_later_syntax_errors() {
+        let o = XargsOptions {
+            eof_str: Some("STOP".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(toks("one\nSTOP\na \"b\n", &o), vec!["one"]);
+        assert_eq!(toks("one STOP two\n", &o), vec!["one"]);
+        let o = XargsOptions {
+            eof_str: Some("STOP".to_string()),
+            replace_str: Some("{}".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(toks("one\nSTOP\na \"b\n", &o), vec!["one"]);
     }
 }

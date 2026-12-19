@@ -66,6 +66,9 @@ touch -a -d '+54 hours' "$TMP/tree/used_future.dat" 2>/dev/null || true
 touch -a -t 202001020304.05 "$TMP/tree/used_recent.dat" 2>/dev/null || true
 ln -s a.txt "$TMP/tree/link_a" 2>/dev/null || true
 ln -s nowhere "$TMP/tree/broken" 2>/dev/null || true
+: > "$TMP/tree/birth_old.dat"
+sleep 0.05
+: > "$TMP/tree/birth_new.dat"
 
 PASS=0
 FAIL=0
@@ -184,6 +187,23 @@ compare "printf time directives"           "$T" -name a.txt -printf '%T+|%Ts|%Tz
 if find --version 2>/dev/null | head -n 1 | grep -qE '4\.(9|1[0-9]|[2-9][0-9])\.'; then
     compare "printf time locale directives" "$T" -name a.txt -printf '%Tc|%Tx|%TX\n'
 fi
+# Birth time (%B / -newerXY with B) requires GNU findutils 4.9+ built with
+# statx/st_birthtime support; probe at runtime and skip otherwise.
+# GNU findutils 4.8 parses %B/-newerXY B but reports -1/no birth time; only
+# compare when the host GNU build actually exposes a valid birth timestamp.
+BIRTH_PROBE="$("$GNU_FIND" "$T/a.txt" -maxdepth 0 -printf '%B@' 2>/dev/null)"
+case "$BIRTH_PROBE" in
+  -*|'') ;;
+  *)
+    compare "printf birth %B@" "$T" -name a.txt -printf '%B@\n'
+    compare "printf birth calendar" "$T" -name a.txt -printf '%BY-%Bm-%Bd %BH:%BM:%BS|%B+|%Bz|%BZ\n'
+    compare "newerBB newer" "$T" -newerBB "$T/birth_old.dat" -printf '%f\n'
+    compare "newerBB reference is old" "$T" -newerBB "$T/birth_new.dat" -printf '%f\n'
+    compare "newerBt date" "$T" -newerBt '2020-01-01' -type f -printf '%f\n'
+    compare "newerBt future" "$T" -newerBt '2030-01-01' -type f
+    compare "newermB ref" "$T" -newermB "$T/birth_old.dat" -name birth_new.dat
+    ;;
+esac
 compare "printf identity"                 "$T" -type f -printf '%f|%D|%F|%H|%S|%u|%g|%U|%G\n'
 compare "printf %S width+prec"            "$T" -type f -printf '[%8S][%.3S][%-8S][%10.2S]\n'
 compare "fstype unknown"                  "$T" -name a.txt -fstype unknown
@@ -258,6 +278,33 @@ compare_xargs "conflict -n then -I"  "a b\n" -n 2 -I{} echo {}
 compare_xargs "conflict -L then -I"  "a b\n" -L 1 -I{} echo {}
 compare_xargs "conflict -I then -L"  "a b\n" -I{} -L 1 echo {}
 compare_xargs "-I implies -x"        "abcdefgh\n" -I{} -s 6 echo {}
+compare_xargs "default NUL truncation"      "a b\0c d\n" printf '[%s]\n'
+compare_xargs "default NUL empty token"     "a b \0c\n" printf '[%s]\n'
+compare_xargs "default NUL inside quotes"   "\"q\0w\" x\n" printf '[%s]\n'
+compare_xargs "double quote backslash"      "\"a\\ b\"\n" printf '[%s]\n'
+compare_xargs "single quote backslash"      "'a\\ b'\n" printf '[%s]\n'
+compare_xargs "CRLF kept in token"          $'a\r\nb\r\n' printf '[%s]\n'
+compare_xargs "EOF trailing backslash"      $'a\\' printf '[%s]\n'
+compare_xargs "escaped newline in token"    $'a\\\nb\n' printf '[%s]\n'
+compare_xargs "-L trailing blank continues" "a \nb\nc\n" -L 1 printf '[%s]\n'
+compare_xargs "-L trailing tab continues"   $'a\t\nb\n' -L 1 printf '[%s]\n'
+compare_xargs "-L implies -x"               "a b\n" -L 1 -s 5 echo
+compare_xargs "-n clears -L implied -x"     "aaaaa b\n" -L 1 -n 2 -s 12 echo
+compare_xargs "-I preserves spacing"        "a   b\t c\n" -I{} printf '[%s]\n' {}
+compare_xargs "-I strips leading only"      "  lead  x  \n" -I{} printf '[%s]\n' {}
+compare_xargs "-I quotes stripped"          "a \"b c\" d\n" -I{} printf '[%s]\n' {}
+compare_xargs "-I physical lines"           "a \nb\nc\n" -I{} printf '[%s]\n' {}
+compare_xargs "-I NUL truncates line"       "a\0b\nc\n" -I{} printf '[%s]\n' {}
+compare_xargs "-I empty input no run"       "" -I{} printf '[%s]\n' 'x{}y'
+compare_xargs "-I whitespace-only no run"   "   \n" -I{} echo MARK
+compare_xargs "-I empty quoted line"        "\"\"\nx\n" -I{} printf '[%s]\n' {}
+compare_xargs "-I escaped newline"          $'a\\\nb\nc\n' -I{} printf '[%s]\n' {}
+compare_xargs "-I lone backslash EOF"       $'\\' -I{} printf '[%s]\n' {}
+compare_xargs "-d NUL silent truncation"    "a\0b:c\n" -d : -n1 printf '<%s>\n'
+compare_xargs "unmatched quote partial exec" "a \"b\n" printf '[%s]\n'
+compare_xargs "-I unmatched partial exec"   "good\nbad \"q\n" -I{} printf '[%s]\n' {}
+compare_xargs "-E STOP ignores malformed tail" "one\nSTOP\na \"b\n" -E STOP printf '<%s>\n'
+compare_xargs "-E ignored with -0"          "a\0STOP\0b\0" -0 -E STOP printf '<%s>\n'
 
 # -o (--open-tty) needs a controlling terminal; exercise it under `script`
 # when available (util-linux, Linux CI).

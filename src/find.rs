@@ -95,6 +95,7 @@ pub enum TimeField {
     Access,
     Modify,
     Change,
+    Birth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -495,12 +496,14 @@ impl ParserState {
                 }
                 let x = match bytes[6] {
                     b'a' => TimeField::Access,
+                    b'B' => TimeField::Birth,
                     b'm' => TimeField::Modify,
                     b'c' => TimeField::Change,
                     _ => return Err(format!("invalid predicate `{t}'")),
                 };
                 let y = match bytes[7] {
                     b'a' => Some(TimeField::Access),
+                    b'B' => Some(TimeField::Birth),
                     b'm' => Some(TimeField::Modify),
                     b'c' => Some(TimeField::Change),
                     b't' => None,
@@ -513,7 +516,13 @@ impl ParserState {
                     })?,
                     Some(field) => {
                         let meta = fs::metadata(&arg).map_err(|e| format!("'{arg}': {e}"))?;
-                        file_time(&meta, field).unwrap_or(UNIX_EPOCH)
+                        match file_time(&meta, field) {
+                            Some(ts) => ts,
+                            None if matches!(field, TimeField::Birth) => {
+                                return Err(format!("Cannot obtain birth time of file '{arg}'"));
+                            }
+                            None => UNIX_EPOCH,
+                        }
                     }
                 };
                 Leaf::Newer {
@@ -901,6 +910,7 @@ fn file_time(meta: &Metadata, field: TimeField) -> Option<SystemTime> {
     match field {
         TimeField::Access => meta.accessed().ok(),
         TimeField::Modify => meta.modified().ok(),
+        TimeField::Birth => meta.created().ok(),
         TimeField::Change => {
             #[cfg(unix)]
             {
@@ -3086,7 +3096,7 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                 );
                 push_string_field(&mut out, s.as_bytes(), &spec);
             }
-            'T' | 'A' | 'C' => {
+            'T' | 'A' | 'C' | 'B' => {
                 i += 1;
                 if i >= chars.len() {
                     break;
@@ -3094,11 +3104,19 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                 let field = match d {
                     'T' => TimeField::Modify,
                     'A' => TimeField::Access,
-                    _ => TimeField::Change,
+                    'C' => TimeField::Change,
+                    _ => TimeField::Birth,
                 };
-                let t = file_time(&meta, field).unwrap_or(UNIX_EPOCH);
-                let p = local_time_parts(t);
+                let t_opt = file_time(&meta, field);
                 let sub = chars[i];
+                if d == 'B' && t_opt.is_none() {
+                    // GNU prints nothing for %B when the filesystem does not
+                    // report a birth time.
+                    i += 1;
+                    continue;
+                }
+                let t = t_opt.unwrap_or(UNIX_EPOCH);
+                let p = local_time_parts(t);
                 let h12 = {
                     let h = p.hour % 12;
                     if h == 0 {

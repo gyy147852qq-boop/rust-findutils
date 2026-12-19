@@ -1493,3 +1493,231 @@ fn xargs_open_tty_option() {
         assert!(err.contains("/dev/tty"), "stderr={err}");
     }
 }
+
+#[test]
+fn find_birth_time_printf_and_newer() {
+    let t = TempTree::new("birth");
+    t.file("old.dat", "old");
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    t.file("new.dat", "new");
+    let o = run_find(&[&t.root_s(), "-name", "*.dat", "-printf", "%f|%B@|%BY\n"]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let lines = sorted(out_lines(&o));
+    assert_eq!(
+        lines.len(),
+        2,
+        "stdout={}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let mut birth_vals = Vec::new();
+    for line in &lines {
+        let parts: Vec<&str> = line.split('|').collect();
+        assert_eq!(parts.len(), 3, "line={line}");
+        let (sec, frac) = parts[1].split_once('.').expect("fractional birth epoch");
+        assert!(
+            sec.parse::<i64>().is_ok_and(|v| v > 1_000_000_000),
+            "line={line}"
+        );
+        assert_eq!(frac.len(), 10, "line={line}");
+        assert_eq!(parts[2].len(), 4, "line={line}");
+        birth_vals.push((parts[0].to_string(), parts[1].parse::<f64>().unwrap()));
+    }
+    let old_birth = birth_vals
+        .iter()
+        .find(|(name, _)| name == "old.dat")
+        .unwrap()
+        .1;
+    let new_birth = birth_vals
+        .iter()
+        .find(|(name, _)| name == "new.dat")
+        .unwrap()
+        .1;
+    assert!(new_birth > old_birth, "old={old_birth} new={new_birth}");
+
+    let old_path = t.s("old.dat");
+    let o = run_find(&[
+        &t.root_s(),
+        "-type",
+        "f",
+        "-newerBB",
+        &old_path,
+        "-printf",
+        "%f\n",
+    ]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["new.dat"]);
+
+    let o = run_find(&[
+        &t.root_s(),
+        "-type",
+        "f",
+        "-name",
+        "new.dat",
+        "-newermB",
+        &old_path,
+    ]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o.stdout).contains("new.dat"));
+
+    let o = run_find(&[
+        &t.root_s(),
+        "-type",
+        "f",
+        "-name",
+        "*.dat",
+        "-newerBt",
+        "2020-01-01",
+        "-printf",
+        "%f\n",
+    ]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(sorted(out_lines(&o)), vec!["new.dat", "old.dat"]);
+}
+
+#[test]
+fn xargs_gnu_tokenization_edges() {
+    // NUL in default mode warns once and truncates the affected item, while
+    // still tokenizing later items on the same line.
+    let mut args = s(&["-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b\0c d\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a", "b", "d"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("WARNING: a NUL character"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // Backslashes inside quotes are literal.
+    let mut args = s(&["-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"\"a\\ b\"\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a\\ b"]);
+
+    // Trailing backslash at EOF is dropped rather than reported as an error.
+    let mut args = s(&["-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a\\");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a"]);
+
+    // Completed args execute before an unmatched-quote error, which uses
+    // GNU's wording.
+    let mut args = s(&["-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a \"b\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(out_lines(&o), vec!["a"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("unmatched double quote"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // -I with no non-blank input does not run the command at all.
+    let mut args = s(&["-I{}"]);
+    args.extend(echo_cmd());
+    args.push("x{}y".into());
+    let o = run_xargs(&args, b"");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(out_lines(&o).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn xargs_unix_whitespace_continuation_and_delimiter() {
+    // -I keeps internal and trailing whitespace while stripping leading
+    // whitespace and quote delimiters.
+    let args = s(&["-I{}", "printf", "[%s]\\n", "{}"]);
+    let o = run_xargs(&args, b"a   b\t c\n");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"[a   b\t c]\n");
+    let o = run_xargs(&args, b"  lead  x  \n");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"[lead  x  ]\n");
+    let o = run_xargs(&args, b"a \"b c\" d\n");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"[a b c d]\n");
+    let o = run_xargs(&args, b"a \nb\nc\n");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"[a ]\n[b]\n[c]\n");
+    let o = run_xargs(&args, b"a\0b\nc\n");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"[a]\n[c]\n");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("WARNING: a NUL character"));
+
+    // A physical line ending in blank continues on the next line for -L.
+    let o = run_xargs(&s(&["-t", "-L", "1", "echo"]), b"a \nb\nc\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a b", "c"]);
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "echo a b\necho c\n");
+
+    // -L implies -x.
+    let o = run_xargs(&s(&["-L", "1", "-s", "12", "echo"]), b"aaaaa b\n");
+    assert_eq!(o.status.code(), Some(1));
+
+    // -E stops reading before a later malformed quote.
+    let o = run_xargs(
+        &s(&["-E", "STOP", "printf", "[%s]\\n"]),
+        b"one\nSTOP\na \"b\n",
+    );
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"[one]\n");
+
+    // CR is kept inside tokens in default mode.
+    let o = run_xargs(&s(&["-n", "1", "printf", "[%s]\\n"]), b"a\r\nb\r\n");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"[a\r]\n[b\r]\n");
+
+    // -d truncates items at embedded NUL bytes silently.
+    let o = run_xargs(
+        &s(&["-d", ":", "-n", "1", "printf", "<%s>\\n"]),
+        b"a\0b:c\n",
+    );
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"<a>\n<c\n>\n");
+    assert!(o.stderr.is_empty());
+
+    // -E has no effect (and warns) when -0 is used.
+    let o = run_xargs(
+        &s(&["-0", "-E", "STOP", "printf", "[%s]\\n"]),
+        b"a\0STOP\0b\0",
+    );
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"[a]\n[STOP]\n[b]\n");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("has no effect"));
+}
