@@ -28,6 +28,7 @@ pub struct XargsOptions {
     pub exit_if_size: bool,
     pub eof_str: Option<String>,
     pub input_file: Option<String>,
+    pub slot_var: Option<String>,
     pub interactive: bool,
     pub show_limits: bool,
     pub help: bool,
@@ -49,6 +50,7 @@ impl Default for XargsOptions {
             exit_if_size: false,
             eof_str: None,
             input_file: None,
+            slot_var: None,
             interactive: false,
             show_limits: false,
             help: false,
@@ -77,7 +79,8 @@ Run COMMAND with arguments read from standard input.
   -L N, --max-lines=N        use at most N input lines per command
   -l[N]                      same as -L N
   -n N, --max-args=N         use at most N arguments per command
-  -P N, --max-procs=N        run up to N processes at a time
+  -P N, --max-procs=N        run up to N processes at a time (0 = as many as possible)
+      --process-slot-var=NAME  set environment variable NAME to a per-worker slot id
   -p, --interactive          prompt before running each command
   -r, --no-run-if-empty      do not run COMMAND if input is empty
   -s N, --max-chars=N        limit command line length to N characters
@@ -102,21 +105,29 @@ fn parse_delim(name: &str, val: &str) -> Result<u8, String> {
         return Ok(bytes[0]);
     }
     if let Some(hex) = val.strip_prefix("\\x") {
-        if let Ok(v) = u8::from_str_radix(hex, 16) {
-            return Ok(v);
+        if !hex.is_empty() && hex.len() <= 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                return Ok(v);
+            }
         }
+        return Err(format!("invalid delimiter `{val}' for {name}"));
     }
     if let Some(rest) = val.strip_prefix('\\') {
-        if let Ok(v) = rest.parse::<u8>() {
-            return Ok(v);
-        }
-        return Ok(match rest {
-            "n" => b'\n',
-            "t" => b'\t',
-            "0" => 0,
-            "r" => b'\r',
-            _ => return Err(format!("invalid delimiter `{val}' for {name}")),
-        });
+        return match rest {
+            "n" => Ok(b'\n'),
+            "t" => Ok(b'\t'),
+            "0" => Ok(0),
+            "r" => Ok(b'\r'),
+            // \NNN is an octal character code (GNU xargs); \0 also lands here for "00".."077".
+            _ if !rest.is_empty()
+                && rest.len() <= 3
+                && rest.bytes().all(|b| (b'0'..=b'7').contains(&b)) =>
+            {
+                u8::from_str_radix(rest, 8)
+                    .map_err(|_| format!("invalid delimiter `{val}' for {name}"))
+            }
+            _ => Err(format!("invalid delimiter `{val}' for {name}")),
+        };
     }
     Err(format!(
         "invalid delimiter `{val}' for {name} (must be a single character)"
@@ -232,7 +243,21 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
                     None => need_next(&mut i, name)?,
                 };
                 let n = parse_usize(name, &v)?;
-                o.max_procs = if n == 0 { 1 } else { n };
+                // GNU treats 0 as "as many processes as possible".
+                o.max_procs = if n == 0 { usize::MAX } else { n };
+            }
+            "--process-slot-var" => {
+                let v = match attached {
+                    Some(v) => v.to_string(),
+                    None => need_next(&mut i, name)?,
+                };
+                if v.is_empty() {
+                    return Err(
+                        "option `--process-slot-var' requires a non-empty variable name"
+                            .to_string(),
+                    );
+                }
+                o.slot_var = Some(v);
             }
             "-s" | "--max-chars" => {
                 let v = match attached {
@@ -272,7 +297,7 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
             }
             s if s.starts_with("-P") && s.len() > 2 => {
                 let n = parse_usize("-P", &s[2..])?;
-                o.max_procs = if n == 0 { 1 } else { n };
+                o.max_procs = if n == 0 { usize::MAX } else { n };
             }
             s if s.starts_with("-s") && s.len() > 2 => {
                 o.max_chars = parse_usize("-s", &s[2..])?;
@@ -601,7 +626,7 @@ fn confirm_interactive(args: &[String]) -> bool {
     }
 }
 
-fn run_one(args: &[String], opts: &XargsOptions) -> i32 {
+fn run_one(args: &[String], opts: &XargsOptions, slot: usize) -> i32 {
     if opts.verbose {
         let line = args
             .iter()
@@ -615,6 +640,9 @@ fn run_one(args: &[String], opts: &XargsOptions) -> i32 {
     }
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..]).stdin(Stdio::null());
+    if let Some(var) = &opts.slot_var {
+        cmd.env(var, slot.to_string());
+    }
     match cmd.status() {
         Ok(st) => status_code(st, &args[0]),
         Err(e) => {
@@ -639,10 +667,13 @@ fn status_code(st: ExitStatus, prog: &str) -> i32 {
 }
 
 fn execute_batches(batches: Vec<Vec<String>>, opts: &XargsOptions) -> i32 {
-    if opts.max_procs <= 1 || batches.len() <= 1 {
+    // `-P 0` is stored as usize::MAX ("as many as possible"); one worker per
+    // batch is the effective upper bound and keeps channel sizing finite.
+    let max_procs = opts.max_procs.min(batches.len()).max(1);
+    if max_procs <= 1 || batches.len() <= 1 {
         let mut agg = Agg { code: 0 };
         for b in &batches {
-            let c = run_one(b, opts);
+            let c = run_one(b, opts, 0);
             agg.merge(c);
             if c == 124 || c == 126 || c == 127 {
                 break;
@@ -651,12 +682,12 @@ fn execute_batches(batches: Vec<Vec<String>>, opts: &XargsOptions) -> i32 {
         return agg.code;
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let (job_tx, job_rx) = mpsc::sync_channel::<Vec<String>>(opts.max_procs * 2);
+    let (job_tx, job_rx) = mpsc::sync_channel::<Vec<String>>(max_procs.saturating_mul(2));
     let job_rx = Arc::new(std::sync::Mutex::new(job_rx));
     let (res_tx, res_rx) = mpsc::channel::<i32>();
     let opts_ref = opts.clone();
     let mut handles = Vec::new();
-    for _ in 0..opts.max_procs.min(batches.len()) {
+    for slot in 0..max_procs {
         let rx = Arc::clone(&job_rx);
         let tx = res_tx.clone();
         let stop_flag = Arc::clone(&stop);
@@ -676,7 +707,7 @@ fn execute_batches(batches: Vec<Vec<String>>, opts: &XargsOptions) -> i32 {
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
-            let c = run_one(&job, &o);
+            let c = run_one(&job, &o, slot);
             if c == 124 {
                 stop_flag.store(true, Ordering::SeqCst);
             }
@@ -751,10 +782,9 @@ pub fn run(args: Vec<String>) -> i32 {
         cmd
     };
     let mut input = Vec::new();
-    let read_res = if let Some(f) = &opts.input_file {
-        File::open(f).and_then(|mut file| file.read_to_end(&mut input).map(|_| ()))
-    } else {
-        io::stdin().lock().read_to_end(&mut input).map(|_| ())
+    let read_res = match opts.input_file.as_deref() {
+        Some("-") | None => io::stdin().lock().read_to_end(&mut input).map(|_| ()),
+        Some(f) => File::open(f).and_then(|mut file| file.read_to_end(&mut input).map(|_| ())),
     };
     if let Err(e) = read_res {
         let _ = writeln!(io::stderr(), "xargs: failed to read input: {e}");
@@ -891,5 +921,23 @@ mod tests {
         assert_eq!(o.max_procs, 3);
         assert_eq!(o.replace_str.as_deref(), Some("{}"));
         assert_eq!(cmd, vec!["echo", "hi"]);
+    }
+
+    #[test]
+    fn delimiter_escapes_and_slot_var() {
+        assert_eq!(parse_delim("-d", "\\72").unwrap(), b':');
+        assert_eq!(parse_delim("-d", "\\x3a").unwrap(), b':');
+        assert_eq!(parse_delim("-d", "\\n").unwrap(), b'\n');
+        assert_eq!(parse_delim("-d", "\\0").unwrap(), 0);
+        assert_eq!(parse_delim("-d", "\\101").unwrap(), b'A');
+        assert!(parse_delim("-d", "ab").is_err());
+        assert!(parse_delim("-d", "\\xZZ").is_err());
+        let args: Vec<String> = ["-P", "0", "--process-slot-var=SLOT", "echo"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (o, _) = parse_args(&args).unwrap();
+        assert_eq!(o.max_procs, usize::MAX);
+        assert_eq!(o.slot_var.as_deref(), Some("SLOT"));
     }
 }

@@ -52,6 +52,10 @@ printf 'hello world' > "$TMP/tree/sub/c.txt"
 printf 'x' > "$TMP/tree/sub/deep/d.txt"
 printf '1234567890' > "$TMP/tree/sub/deep/e.log"
 printf 'ignored' > "$TMP/tree/target/t.txt"
+: > "$TMP/tree/old_a.dat"
+: > "$TMP/tree/new_b.dat"
+touch -t 202001020304.05 "$TMP/tree/old_a.dat" 2>/dev/null || true
+touch -t 202101020304.05 "$TMP/tree/new_b.dat" 2>/dev/null || true
 ln -s a.txt "$TMP/tree/link_a" 2>/dev/null || true
 ln -s nowhere "$TMP/tree/broken" 2>/dev/null || true
 
@@ -114,6 +118,17 @@ compare "mmin -5"                         "$T" -name a.txt -mmin -5
 compare "newer"                           "$T" -newer "$T/a.txt" -type f
 compare "perm -644"                       "$T" -name a.txt -perm -644
 compare "uid"                             "$T" -uid "$(id -u)"
+compare "ls all"                           "$T" -ls
+compare "daystart mtime 0"                 "$T" -daystart -mtime 0
+compare "newerXY mtime date"              "$T" -newermt '2020-06-01'
+compare "newerXY future date"             "$T" -newermt '2030-01-01'
+compare "newerXY epoch"                   "$T" -newermt '@1600000000'
+compare "neweram ref"                     "$T" -neweram "$T/new_b.dat"
+compare "newerct date"                    "$T" -newerct '2020-06-01 00:00:00'
+compare "perm symbolic exact"             "$T" -name a.txt -perm u=rw,g=r,o=r
+compare "perm symbolic no"                "$T" -name a.txt -perm u=rw
+compare "perm symbolic all"               "$T" -name a.txt -perm -u+w
+compare "perm symbolic any"               "$T" -name a.txt -perm /g+w
 compare "user by name"                    "$T" -user "$(id -un)"
 compare "group by name"                   "$T" -group "$(id -gn)"
 compare "user numeric"                    "$T" -user "$(id -u)"
@@ -128,6 +143,8 @@ compare "printf width+prec"               "$T" -type f -printf '[%10s][%-10s][%.
 compare "printf %M|%m width"              "$T" -name a.txt -printf '[%-12M][%4m][%#m]\n'
 compare "printf %b|%k"                    "$T" -type f -printf '%b|%k\n'
 compare "printf %h|%P width"              "$T" -name d.txt -printf '[%h][%.4P]\n'
+compare "printf ctime-style"               "$T" -name a.txt -printf 'a=[%a]\nc=[%c]\nt=[%t]\n'
+compare "printf time directives"           "$T" -name a.txt -printf '%T+|%Tc|%Ts|%Tz|%TZ|%TR|%Tr|%TI|%Tp|%Tx|%TX|%TD|%Tu|%Tw|%TU|%TW|%TV|%TG|%Tg|%Th|%Tk|%Tl|%T@\n'
 compare "printf identity"                 "$T" -type f -printf '%f|%D|%F|%H|%S|%u|%g|%U|%G\n'
 compare "printf %S width+prec"            "$T" -type f -printf '[%8S][%.3S][%-8S][%10.2S]\n'
 compare "fstype unknown"                  "$T" -name a.txt -fstype unknown
@@ -188,6 +205,10 @@ compare_xargs "-P 4 -n 2"           "0\n1\n2\n3\n4\n5\n" -P 4 -n 2 sh -c 'echo "
 compare_xargs "exit 123"            "a\n" false
 compare_xargs "exit 127"            "a\n" no-such-command-xyz
 compare_xargs "-s too small"        "a\nb\n" -s 4 -x printf '%s\n'
+compare_xargs "slot var -P 2"       "a\nb\n" -P 2 -n 1 --process-slot-var=SLOT sh -c 'echo "$SLOT:$1"' _
+compare_xargs "-a - stdin"          "x y\n" -a - -n 1 echo
+compare_xargs "-d octal"            "a:b:" -d '\72' -n 1 echo
+compare_xargs "-P 0"                "1\n2\n3\n" -P 0 -n 1 echo
 
 echo
 echo "Total: $PASS passed, $FAIL failed"

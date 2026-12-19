@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion
-- 18 unit tests + 26–34 end-to-end CLI tests + a differential test script against GNU findutils (75+ cases)
+- 21 unit tests + 27–39 end-to-end CLI tests + a differential test script against GNU findutils (94 cases)
 
 ## Prebuilt binaries
 
@@ -55,7 +55,7 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | `-xdev` / `-mount` | Do not descend into directories on other filesystems |
 | `-follow` | Deprecated form of `-L` |
 | `-ignore_readdir_race` | Do not report errors for files that vanish during traversal |
-| `-daystart` | Measure `-mtime`/`-atime`/`-ctime` from the start of today (UTC approximation) |
+| `-daystart` | Measure `-mtime`/`-atime`/`-ctime` from local midnight |
 | `-files0-from FILE` | Read NUL-separated starting points from `FILE` (`-` means stdin) |
 
 ### Tests (predicates)
@@ -70,12 +70,13 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | `-size [+-]N[cwbkMG]` | Size in bytes `c`, 2-byte words `w`, 512-byte blocks `b`, KiB `k`, MiB `M`, GiB `G` |
 | `-mtime N` / `-atime` / `-ctime` | Modification / access / status-change time in 24h periods (`+N`, `-N`, `N`) |
 | `-mmin N` / `-amin` / `-cmin` | Same, in minutes |
-| `-newer FILE` / `-anewer` / `-cnewer` | Modification / access / change time newer than `FILE` (sub-second precision) |
+| `-newer FILE` / `-anewer` / `-cnewer` | Modification / access / change time newer than `FILE`'s modification time (sub-second precision) |
+| `-newerXY REF` | X and Y are `a` (access), `m` (modify), `c` (change); `Y=t` parses `REF` as a date/time instead of a file. Supported date forms: `YYYY-MM-DD[( \|T)HH:MM[:SS[.frac]]][Z±HH[:MM]]`, `HH:MM[:SS]`, `@EPOCH[.frac]`, `now`/`today`/`yesterday`/`tomorrow`, `N seconds\|minutes\|hours\|days\|weeks\|months\|years ago` (see Limitations) |
 | `-uid N` / `-gid N` | Numeric owner / group id with comparison prefixes |
 | `-user NAME` / `-group NAME` | Match owner / group by name (from `/etc/passwd` / `/etc/group`) or numeric id; unknown names are an error |
 | `-nouser` / `-nogroup` | True when the file's uid / gid has no entry in `/etc/passwd` / `/etc/group` |
 | `-fstype TYPE` | Match the filesystem type of the file (Linux: from `/proc/self/mountinfo`; `unknown` when not listed) |
-| `-perm [-/]MODE` | Permission bits (octal): exact, `-MODE` all bits set, `/MODE` any bit set |
+| `-perm [-/]MODE` | Permission bits: octal (`644`) or symbolic (`u=rw,g=r,o=r`, `-u+w`, `/g+w`, `a=r`, `u+s`, `+t`); `-MODE` all bits set, `/MODE` any bit set |
 | `-links [+-]N` | Hard link count (Unix) |
 | `-inum [+-]N` / `-samefile FILE` | Inode number / same inode (Unix) |
 | `-readable` / `-writable` / `-executable` | Permission checks |
@@ -87,9 +88,9 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | Action | Description |
 | --- | --- |
 | `-print` / `-print0` | Print path followed by newline / NUL (default action when no other action is given) |
-| `-printf FORMAT` | Formatted output: `%p %f %h %P %s %m %M %y %Y %l %d %i %n %u %g %U %G %b %k %D %F %H %S`, `%T@ %TY %Tm %Td %TH %TM %TS %Ta %Tb %Tj %TF %TT` (also `%A*`/`%C*`), escapes `\n \t \0 \xHH`/octal, `\c`; supports printf-style flags/width/precision such as `%10s`, `%-10f`, `%.3f`, `%06d`, `%+d`, `%#m`, `%8S`. `%u`/`%g` print owner/group names, `%U`/`%G` numeric ids, `%D` device number, `%F` filesystem type, `%H` the starting point, `%S` sparseness (`blocks*512/size`, C `%g` formatting) |
+| `-printf FORMAT` | Formatted output: `%p %f %h %P %s %m %M %y %Y %l %d %i %n %u %g %U %G %b %k %D %F %H %S %a %c %t`, `%T*` (also `%A*`/`%C*`): `@ + c s R r I l p k M S d e m Y y b B h j a u w U W V G g D x X z Z F T n t %`, escapes `\n \t \0 \xHH`/octal, `\c`; supports printf-style flags/width/precision such as `%10s`, `%-10f`, `%.3f`, `%06d`, `%+d`, `%#m`, `%8S`. `%u`/`%g` print owner/group names, `%U`/`%G` numeric ids, `%D` device number, `%F` filesystem type, `%H` the starting point, `%S` sparseness (`blocks*512/size`, C `%g` formatting); time directives use local time and GNU's 10-digit fractional seconds |
 | `-fprint FILE` / `-fprint0 FILE` / `-fprintf FILE FORMAT` | Write results to a file (truncated on first write) |
-| `-ls` | `ls -dils`-style listing with GNU column layout: inode, 1K blocks from `st_blocks`, mode, links, owner/group names, size, timestamp and path |
+| `-ls` | `ls -dils`-style listing with GNU column layout: inode, 1K blocks from `st_blocks`, mode, links, owner/group names, size, local timestamp (HH:MM within the last six months, year otherwise) and path |
 | `-delete` | Delete matched entries (implies `-depth`; non-empty directories are reported as errors) |
 | `-exec CMD ... \;` | Run command once per matched file, replacing every occurrence of `{}` |
 | `-exec CMD ... {} +` | Run command once with as many matched files as possible appended at `{}` (batched, ~100 KB cap) |
@@ -114,13 +115,14 @@ xargs [OPTION]... COMMAND [INITIAL-ARGS]...
 | Option | Description |
 | --- | --- |
 | `-0`, `--null` | Items are separated by NUL bytes, quotes/backslashes are literal |
-| `-a FILE`, `--arg-file=FILE` | Read items from `FILE` instead of stdin |
+| `-a FILE`, `--arg-file=FILE` | Read items from `FILE` instead of stdin (`-` means stdin) |
 | `-d DELIM`, `--delimiter=DELIM` | Single-character (or `\xHH` / `\n` / `\t` / `\0`) item delimiter |
 | `-E END` / `-e[END]` | Logical end-of-file string; matching item and everything after it is ignored |
 | `-I R`, `--replace[=R]` / `-i[R]` | Replace occurrences of `R` (default `{}`) in initial args; one input line per command |
 | `-L N`, `--max-lines=N` / `-l[N]` | Use at most `N` logical input lines per command |
 | `-n N`, `--max-args=N` | Use at most `N` arguments per command |
-| `-P N`, `--max-procs=N` | Run up to `N` processes in parallel |
+| `-P N`, `--max-procs=N` | Run up to `N` processes in parallel (`0` = as many as possible) |
+| `--process-slot-var=NAME` | Set `NAME` in each child to a per-worker slot id (0, 1, ...) |
 | `-p`, `--interactive` | Prompt before running each command |
 | `-r`, `--no-run-if-empty` | Do not run the command if the input is empty |
 | `-s N`, `--max-chars=N` | Limit the command line to `N` characters (default 128 KiB) |
@@ -164,7 +166,7 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 18 unit tests + CLI tests: 26 on Windows, 32 on macOS, 34 on Linux
+cargo test              # 21 unit tests + CLI tests: 27 on Windows, 36 on macOS, 39 on Linux
 bash scripts/compare-gnu.sh   # differential test against GNU findutils (Linux/macOS/WSL/Git-Bash)
 ```
 
@@ -175,14 +177,15 @@ The differential script builds a fixture tree, runs the same command lines throu
 - `-regex` / `-iregex` use a built-in extended-regex subset (`. ^ $ * + ? | () [] [^] \d \w \s`), not the full Emacs regex syntax GNU find uses by default.
 - `-user NAME` / `-group NAME` and `-nouser` / `-nogroup` read `/etc/passwd` and `/etc/group` directly (no NSS/LDAP/OpenDirectory lookup) in this zero-dependency build, so accounts that exist only in a directory service are not resolved; on non-Unix platforms they never match.
 - `-perm` on Windows approximates mode bits from the read-only flag (files `444`/`666`, directories `777`).
-- `-daystart` truncates the current time to the UTC day boundary instead of local midnight.
-- `-fstype` resolves the filesystem type on Linux via `/proc/self/mountinfo` (by device major:minor); other platforms, and devices not listed there, report `unknown`.
+- `-newerXt` implements the common date forms listed above rather than GNU's full `parse_datetime` grammar (no free-form month names, ambiguous `MM/DD/YYYY` strings, or timezone abbreviations); unparseable dates are an error, as with GNU find.
+- `-fstype` resolves the filesystem type on Linux via `/proc/self/mountinfo` (by device major:minor); other platforms, and devices not listed there, report `unknown` in `%F`; `-fstype` never matches an undetermined filesystem (even the literal `unknown`), matching GNU find.
 - `-printf` supports the directives listed above; GNU's other floating-point/scientific conversions and `%Z` are not implemented. Width/precision/flags follow C `printf` semantics for integer, string and `%S` directives.
-- `-ls` prints a GNU-sized `ls -dils` line with owner/group names, but timestamps are UTC (no local timezone database), whereas GNU `-ls` shows local time. Block counts on Unix come from `st_blocks` (`%b` = 512-byte blocks, `%k` = 1K blocks), and fall back to size-rounded-up blocks on non-Unix platforms.
+- `-ls` prints a GNU-sized `ls -dils` line with owner/group names and local timestamps (via `localtime_r` on Unix and the Win32 timezone API on Windows); block counts on Unix come from `st_blocks` (`%b` = 512-byte blocks, `%k` = 1K blocks), and fall back to size-rounded-up blocks on non-Unix platforms.
 - On Unix, `-print`, `-print0`, `-printf`, `-ls`, `-fprint*`, `-exec*` and `-delete` operate on raw path bytes, so non-UTF-8 file names survive round trips; pattern matching (`-name`, `-path`, `-regex`, ...) and ordering still use a lossy UTF-8 view, and non-UTF-8 *command-line arguments* (starting points, patterns) are converted lossily at startup.
 - `-ok`/`-okdir`/`-p` read confirmation from the terminal (`/dev/tty` / `CONIN$`), falling back to "no" when unavailable.
 - `-O` optimization levels and `-D` debug options are accepted and ignored.
 - xargs `-s` accounting is a byte-count approximation of GNU's `execvp` `ARG_MAX` accounting; it is deterministic but may split batches slightly differently.
+- `-newerBt` / birth-time predicates (`B`) and `-perm` symbolic forms that copy permissions between classes (`u=g`) are not supported.
 
 ## License
 

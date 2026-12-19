@@ -983,9 +983,15 @@ fn find_fstype_filter_matches_printf() {
     let ty = String::from_utf8_lossy(&o.stdout).trim().to_string();
     assert!(!ty.is_empty());
 
+    // GNU `%F` prints "unknown" when the device is not in mountinfo, and
+    // `-fstype` never matches an unknown filesystem (even literally "unknown").
     let o = run_find(&[&t.s("f.bin"), "-fstype", &ty]);
     assert!(o.status.success());
-    assert!(String::from_utf8_lossy(&o.stdout).contains("f.bin"));
+    if ty == "unknown" {
+        assert!(o.stdout.is_empty(), "unknown fstype must not match");
+    } else {
+        assert!(String::from_utf8_lossy(&o.stdout).contains("f.bin"));
+    }
 
     // Unknown filesystem types simply never match, without an error.
     let o = run_find(&[&t.s("f.bin"), "-fstype", "nosuchfs"]);
@@ -1032,4 +1038,235 @@ fn find_execdir_rejects_unsafe_path() {
         String::from_utf8_lossy(&o.stderr)
     );
     assert!(String::from_utf8_lossy(&o.stdout).contains("f.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn find_local_times_and_ls_match_localtime() {
+    let t = TempTree::new("local-time");
+    t.file("old.bin", "x");
+    t.file("new.bin", "y");
+    let old = t.path("old.bin");
+    let st = Command::new("touch")
+        .env("TZ", "UTC0")
+        .args(["-t", "202401020304.05"])
+        .arg(&old)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let root = t.root_s();
+    let o = Command::new(FIND)
+        .env("TZ", "UTC0")
+        .args([
+            &root,
+            "-name",
+            "old.bin",
+            "-printf",
+            "%t|%T+|%Tc|%Tz|%TZ|%Ts|%Tx|%TU|%TW|%TV|%TG",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        text.contains("Tue Jan  2 03:04:05.0000000000 2024|2024-01-02+03:04:05.0000000000|Tue 02 Jan 2024 03:04:05 AM "),
+        "{text}"
+    );
+    assert!(text.contains("|+0000|"), "{text}");
+    assert!(
+        text.ends_with("|1704164645|01/02/2024|00|01|01|2024"),
+        "{text}"
+    );
+
+    // Old timestamps show the year; recent ones show HH:MM from localtime.
+    let o = Command::new(FIND)
+        .env("TZ", "UTC0")
+        .arg(&root)
+        .args(["-name", "old.bin", "-ls"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("Jan  2  2024"), "{text}");
+
+    let before = Command::new("date")
+        .args(["-u", "+%b %e %H:%M"])
+        .output()
+        .unwrap();
+    let o = Command::new(FIND)
+        .env("TZ", "UTC0")
+        .arg(&root)
+        .args(["-name", "new.bin", "-ls"])
+        .output()
+        .unwrap();
+    let after = Command::new("date")
+        .args(["-u", "+%b %e %H:%M"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    let b = String::from_utf8_lossy(&before.stdout).trim().to_string();
+    let a = String::from_utf8_lossy(&after.stdout).trim().to_string();
+    assert!(text.contains(&b) || text.contains(&a), "date={a} ls={text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn find_newer_xy_and_date_errors() {
+    let t = TempTree::new("newerxy");
+    t.file("a.bin", "a");
+    t.file("b.bin", "b");
+    for (name, stamp) in [("a.bin", "202406011200.00"), ("b.bin", "202406011100.00")] {
+        let st = Command::new("touch")
+            .env("TZ", "UTC0")
+            .args(["-t", stamp])
+            .arg(t.path(name))
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let root = t.root_s();
+
+    // -newermt parses an absolute date/time.
+    let o = Command::new(FIND)
+        .env("TZ", "UTC0")
+        .args([&root, "-newermt", "2024-06-01 11:30:00", "-printf", "%f\n"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("a.bin"), "{text}");
+    assert!(!text.contains("b.bin"), "{text}");
+
+    // -newerXY compares the selected time of the current file with Y of REF.
+    let o = run_find(&[&root, "-neweram", &t.s("b.bin"), "-printf", "%f\n"]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("a.bin") && !text.contains("b.bin"), "{text}");
+
+    // @EPOCH reference: both fixtures are newer than 2024-01-02.
+    let o = run_find(&[&root, "-newermt", "@1704164645", "-printf", "%f\n"]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("a.bin") && text.contains("b.bin"), "{text}");
+
+    // Unparseable dates and malformed predicates are errors (exit 1).
+    let o = run_find(&[&root, "-newermt", "not-a-date"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("cannot figure out"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = run_find(&[&root, "-newerxy", "a.bin"]);
+    assert_eq!(o.status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn find_perm_symbolic_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TempTree::new("perm-sym");
+    t.file("f.bin", "x");
+    fs::set_permissions(t.path("f.bin"), fs::Permissions::from_mode(0o644)).unwrap();
+    let cases = [
+        ("u=rw", false),
+        ("644", true),
+        ("-u+w", true),
+        ("/g+w", false),
+        ("u=rw,g=r,o=r", true),
+        ("u=rw,g=r", false),
+        ("u=r", false),
+        ("-u=r", true),
+        ("a=r", false),
+        ("/o+w", false),
+        ("u+w", false),
+    ];
+    for (mode, expected) in cases {
+        let o = run_find(&[&t.s("f.bin"), "-perm", mode]);
+        assert!(
+            o.status.success(),
+            "mode={mode} stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).contains("f.bin"),
+            expected,
+            "mode={mode} stdout={}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+    }
+}
+
+#[test]
+fn xargs_dash_a_stdin_octal_delimiter_and_p0() {
+    // -a - reads items from stdin like GNU xargs.
+    let mut args = s(&["-a", "-", "-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"x y\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["x", "y"]);
+
+    // -d '\72' is octal for ':'.
+    let mut args = s(&["-d", "\\72", "-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a:b:");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a", "b"]);
+
+    // -P 0 means "as many processes as possible".
+    let mut args = s(&["-P", "0", "-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"1\n2\n3\n");
+    assert!(o.status.success());
+    assert_eq!(sorted(out_lines(&o)), vec!["1", "2", "3"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn xargs_process_slot_var() {
+    let args = s(&[
+        "-P",
+        "2",
+        "-n",
+        "1",
+        "--process-slot-var=SLOT",
+        "sh",
+        "-c",
+        "echo \"$SLOT:$1\"",
+        "_",
+    ]);
+    let o = run_xargs(&args, b"a\nb\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let lines = out_lines(&o);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let mut slots: Vec<String> = lines
+        .iter()
+        .map(|l| l.split(':').next().unwrap().to_string())
+        .collect();
+    let mut vals: Vec<String> = lines
+        .iter()
+        .map(|l| l.split(':').nth(1).unwrap().to_string())
+        .collect();
+    slots.sort();
+    vals.sort();
+    assert_eq!(slots, vec!["0", "1"]);
+    assert_eq!(vals, vec!["a", "b"]);
 }

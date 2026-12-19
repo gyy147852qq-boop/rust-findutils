@@ -455,15 +455,9 @@ impl ParserState {
             "-newer" | "-anewer" | "-cnewer" => {
                 let f = self.take_arg(&tok)?;
                 let meta = fs::metadata(&f).map_err(|e| format!("'{f}': {e}"))?;
-                let t = file_time(
-                    &meta,
-                    match tok.as_str() {
-                        "-anewer" => TimeField::Access,
-                        "-cnewer" => TimeField::Change,
-                        _ => TimeField::Modify,
-                    },
-                )
-                .unwrap_or(UNIX_EPOCH);
+                // GNU compares the current file's access/change/modify time with
+                // the reference file's modification time.
+                let t = file_time(&meta, TimeField::Modify).unwrap_or(UNIX_EPOCH);
                 let field = match tok.as_str() {
                     "-anewer" => TimeField::Access,
                     "-cnewer" => TimeField::Change,
@@ -472,6 +466,39 @@ impl ParserState {
                 Leaf::Newer {
                     field,
                     reference: t,
+                }
+            }
+            t if t.starts_with("-newer") => {
+                let bytes = t.as_bytes();
+                if bytes.len() != 8 {
+                    return Err(format!("invalid predicate `{t}'"));
+                }
+                let x = match bytes[6] {
+                    b'a' => TimeField::Access,
+                    b'm' => TimeField::Modify,
+                    b'c' => TimeField::Change,
+                    _ => return Err(format!("invalid predicate `{t}'")),
+                };
+                let y = match bytes[7] {
+                    b'a' => Some(TimeField::Access),
+                    b'm' => Some(TimeField::Modify),
+                    b'c' => Some(TimeField::Change),
+                    b't' => None,
+                    _ => return Err(format!("invalid predicate `{t}'")),
+                };
+                let arg = self.take_arg(&tok)?;
+                let reference = match y {
+                    None => parse_date_string(&arg).ok_or_else(|| {
+                        format!("I cannot figure out how to interpret '{arg}' as a date or time")
+                    })?,
+                    Some(field) => {
+                        let meta = fs::metadata(&arg).map_err(|e| format!("'{arg}': {e}"))?;
+                        file_time(&meta, field).unwrap_or(UNIX_EPOCH)
+                    }
+                };
+                Leaf::Newer {
+                    field: x,
+                    reference,
                 }
             }
             "-user" => {
@@ -509,7 +536,7 @@ impl ParserState {
             "-nogroup" => Leaf::Nogroup,
             "-perm" => {
                 let spec = self.take_arg(&tok)?;
-                let (kind, digits) = if let Some(r) = spec.strip_prefix('-') {
+                let (kind, rest) = if let Some(r) = spec.strip_prefix('-') {
                     (PermKind::All, r)
                 } else if let Some(r) = spec.strip_prefix('/') {
                     (PermKind::Any, r)
@@ -518,8 +545,11 @@ impl ParserState {
                 } else {
                     (PermKind::Exact, spec.as_str())
                 };
-                let mode =
-                    u32::from_str_radix(digits, 8).map_err(|_| format!("invalid mode `{spec}'"))?;
+                let mode = if !rest.is_empty() && rest.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                    u32::from_str_radix(rest, 8).map_err(|_| format!("invalid mode `{spec}'"))?
+                } else {
+                    parse_symbolic_mode(rest).ok_or_else(|| format!("invalid mode `{spec}'"))?
+                };
                 Leaf::Perm { mode, kind }
             }
             "-links" => {
@@ -620,6 +650,112 @@ fn parse_cmp_prefix(s: &str) -> Result<(Cmp, &str), String> {
     } else {
         Ok((Cmp::Equal, s))
     }
+}
+
+/// Parse a symbolic chmod-style mode such as `u=rw,g=r`, `u+w`, `a=r`,
+/// `ugo+r`, `u+s`, `+t` into a permission bitset (as GNU `mode_compile` does
+/// for `-perm`). Returns `None` for malformed specifications.
+fn parse_symbolic_mode(spec: &str) -> Option<u32> {
+    if spec.is_empty() {
+        return None;
+    }
+    let mut mode: u32 = 0;
+    for clause in spec.split(',') {
+        let b = clause.as_bytes();
+        if b.is_empty() {
+            return None;
+        }
+        let mut i = 0usize;
+        // who: u=1, g=2, o=4; no who means all.
+        let mut who: u8 = 0;
+        while i < b.len() {
+            match b[i] {
+                b'u' => who |= 1,
+                b'g' => who |= 2,
+                b'o' => who |= 4,
+                b'a' => who |= 7,
+                _ => break,
+            }
+            i += 1;
+        }
+        if who == 0 {
+            who = 7;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        let op = b[i];
+        if !matches!(op, b'+' | b'-' | b'=') {
+            return None;
+        }
+        i += 1;
+        // `u=` (empty permission list) is valid and clears the selected bits.
+        if i >= b.len() && op != b'=' {
+            return None;
+        }
+        let mut bits: u32 = 0;
+        for &p in &b[i..] {
+            match p {
+                b'r' => {
+                    if who & 1 != 0 {
+                        bits |= 0o400;
+                    }
+                    if who & 2 != 0 {
+                        bits |= 0o040;
+                    }
+                    if who & 4 != 0 {
+                        bits |= 0o004;
+                    }
+                }
+                b'w' => {
+                    if who & 1 != 0 {
+                        bits |= 0o200;
+                    }
+                    if who & 2 != 0 {
+                        bits |= 0o020;
+                    }
+                    if who & 4 != 0 {
+                        bits |= 0o002;
+                    }
+                }
+                b'x' | b'X' => {
+                    if who & 1 != 0 {
+                        bits |= 0o100;
+                    }
+                    if who & 2 != 0 {
+                        bits |= 0o010;
+                    }
+                    if who & 4 != 0 {
+                        bits |= 0o001;
+                    }
+                }
+                b's' => {
+                    if who & 1 != 0 {
+                        bits |= 0o4000;
+                    }
+                    if who & 2 != 0 {
+                        bits |= 0o2000;
+                    }
+                }
+                b't' => {
+                    if who & 4 != 0 {
+                        bits |= 0o1000;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let mask: u32 = (if who & 1 != 0 { 0o700 } else { 0 })
+            | (if who & 2 != 0 { 0o070 } else { 0 })
+            | (if who & 4 != 0 { 0o007 } else { 0 });
+        match op {
+            b'+' => mode |= bits,
+            b'-' => mode &= !bits,
+            b'=' => mode = (mode & !mask) | bits,
+            _ => return None,
+        }
+    }
+    Some(mode)
 }
 
 fn split_size_unit(rest: &str) -> Result<(&str, SizeUnit), String> {
@@ -1003,8 +1139,9 @@ Tests (N can be +N or -N or N):
       -atime N -ctime N -mtime N -amin N -cmin N -mmin N
       -empty -executable -false -fstype TYPE -gid N -group NAME
       -ilname PATTERN -iname PATTERN -inum N -ipath PATTERN -iregex PATTERN
-      -links N -lname PATTERN -name PATTERN -newer FILE -nogroup -nouser
-      -path PATTERN -perm [-/]MODE -readable -regex PATTERN -samefile FILE
+      -links N -lname PATTERN -name PATTERN -newer FILE -newerXY REF -nogroup
+      -nouser -path PATTERN -perm [-/]MODE -readable -regex PATTERN
+      -samefile FILE
       -size N[cwbkMG] -true -type [bcdpflsD] -uid N -user NAME -writable
 
 Actions:
@@ -1150,15 +1287,12 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     }
 
+    let now_sys = SystemTime::now();
     let now = if cfg.daystart {
-        // Truncate `now` to the start of the current UTC day (approximation).
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        UNIX_EPOCH + std::time::Duration::from_secs(secs - secs % 86400)
+        // GNU -daystart measures from local midnight.
+        start_of_local_day(now_sys)
     } else {
-        SystemTime::now()
+        now_sys
     };
 
     let ctx = Ctx {
@@ -1467,7 +1601,9 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
             };
             let delta = secs_between(t, ctx.now);
             let unit: i128 = if *minutes { 60 } else { 86400 };
-            let q = delta.div_euclid(unit);
+            // GNU divides with C integer truncation toward zero: with
+            // -daystart, a file modified later today yields 0, not -1.
+            let q = delta / unit;
             cmp.apply(q, *n as i128)
         }
         Leaf::Newer { field, reference } => {
@@ -1561,7 +1697,7 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
         }
         Leaf::Fstype(ty) => {
             let m = cur.meta(&ctx.cfg);
-            filesystem_type(&m) == *ty
+            filesystem_type(&m).as_deref() == Some(ty.as_str())
         }
         Leaf::Perm { mode, kind } => {
             let m = cur.meta(&ctx.cfg);
@@ -1906,15 +2042,59 @@ struct TmParts {
     hour: u32,
     minute: u32,
     second: u32,
+    /// 0 = Sunday .. 6 = Saturday
+    wday: u32,
+    /// 0-based day of year
+    yday: u32,
+    /// Seconds east of UTC (local time offset at this instant).
+    gmtoff: i64,
+    zone: String,
     epoch: i64,
+    nsec: u32,
 }
 
-fn system_time_parts(t: SystemTime) -> TmParts {
-    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = dur.as_secs() as i64;
-    // Civil-from-days algorithm (Howard Hinnant), UTC.
-    let days = secs.div_euclid(86400);
-    let sod = secs.rem_euclid(86400);
+/// Split a `SystemTime` into signed epoch seconds and nanoseconds.
+fn epoch_parts(t: SystemTime) -> (i64, u32) {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            if d.subsec_nanos() == 0 {
+                (-(d.as_secs() as i64), 0)
+            } else {
+                (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+            }
+        }
+    }
+}
+
+fn from_epoch_parts(secs: i64, nsec: u32) -> SystemTime {
+    if secs >= 0 {
+        UNIX_EPOCH + std::time::Duration::new(secs as u64, nsec)
+    } else if nsec == 0 {
+        UNIX_EPOCH - std::time::Duration::from_secs((-secs) as u64)
+    } else {
+        UNIX_EPOCH - std::time::Duration::new((-secs - 1) as u64, 1_000_000_000 - nsec)
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 {
+        month as i64 - 3
+    } else {
+        month as i64 + 9
+    };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Inverse of `days_from_civil`: (year, month 1-12, day 1-31).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097;
@@ -1925,15 +2105,508 @@ fn system_time_parts(t: SystemTime) -> TmParts {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+/// UTC civil fields with zero offset; used as a fallback and for tests.
+fn utc_parts(secs: i64, nsec: u32) -> TmParts {
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let (year, month, day) = civil_from_days(days);
     TmParts {
         year,
-        month: m as u32,
-        day: d as u32,
+        month,
+        day,
         hour: (sod / 3600) as u32,
         minute: ((sod % 3600) / 60) as u32,
         second: (sod % 60) as u32,
+        wday: (days + 4).rem_euclid(7) as u32,
+        yday: day_of_year(year, month, day) - 1,
+        gmtoff: 0,
+        zone: "UTC".to_string(),
         epoch: secs,
+        nsec,
     }
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct CTm {
+    tm_sec: std::os::raw::c_int,
+    tm_min: std::os::raw::c_int,
+    tm_hour: std::os::raw::c_int,
+    tm_mday: std::os::raw::c_int,
+    tm_mon: std::os::raw::c_int,
+    tm_year: std::os::raw::c_int,
+    tm_wday: std::os::raw::c_int,
+    tm_yday: std::os::raw::c_int,
+    tm_isdst: std::os::raw::c_int,
+    tm_gmtoff: std::os::raw::c_long,
+    tm_zone: *const std::os::raw::c_char,
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn localtime_r(time: *const i64, result: *mut CTm) -> *mut CTm;
+}
+
+#[cfg(unix)]
+fn local_offset_at(secs: i64) -> i64 {
+    unsafe {
+        let mut tm: CTm = std::mem::zeroed();
+        if localtime_r(&secs, &mut tm).is_null() {
+            0
+        } else {
+            tm.tm_gmtoff as i64
+        }
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinFileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn FileTimeToSystemTime(ft: *const WinFileTime, st: *mut WinSystemTime) -> i32;
+    fn SystemTimeToFileTime(st: *const WinSystemTime, ft: *mut WinFileTime) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(
+        tz: *const std::ffi::c_void,
+        utc: *const WinSystemTime,
+        local: *mut WinSystemTime,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn win_filetime_to_i64(ft: &WinFileTime) -> i64 {
+    (((ft.high as u64) << 32) | ft.low as u64) as i64
+}
+
+#[cfg(windows)]
+fn win_local_parts(secs: i64) -> Option<TmParts> {
+    // FILETIME counts 100-ns intervals since 1601-01-01 UTC.
+    let ticks = secs.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    if ticks < 0 || ticks / 10_000_000 > i64::MAX / 10 {
+        return None;
+    }
+    let ft = WinFileTime {
+        low: ticks as u32,
+        high: (ticks >> 32) as u32,
+    };
+    unsafe {
+        let mut utc = std::mem::zeroed::<WinSystemTime>();
+        if FileTimeToSystemTime(&ft, &mut utc) == 0 {
+            return None;
+        }
+        let mut local = std::mem::zeroed::<WinSystemTime>();
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return None;
+        }
+        let mut lft = std::mem::zeroed::<WinFileTime>();
+        if SystemTimeToFileTime(&local, &mut lft) == 0 {
+            return None;
+        }
+        let lsecs = win_filetime_to_i64(&lft) / 10_000_000 - 11_644_473_600;
+        let year = local.year as i64;
+        let month = local.month as u32;
+        let day = local.day as u32;
+        let gmtoff = lsecs - secs;
+        Some(TmParts {
+            year,
+            month,
+            day,
+            hour: local.hour as u32,
+            minute: local.minute as u32,
+            second: local.second as u32,
+            wday: local.day_of_week as u32,
+            yday: day_of_year(year, month, day) - 1,
+            gmtoff,
+            zone: format_offset_short(gmtoff),
+            epoch: secs,
+            nsec: 0,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn local_offset_at(secs: i64) -> i64 {
+    win_local_parts(secs).map(|p| p.gmtoff).unwrap_or(0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_offset_at(_secs: i64) -> i64 {
+    0
+}
+
+/// Break a `SystemTime` into local-time civil fields (timezone-aware).
+fn local_time_parts(t: SystemTime) -> TmParts {
+    let (secs, nsec) = epoch_parts(t);
+    #[cfg(unix)]
+    unsafe {
+        let mut tm: CTm = std::mem::zeroed();
+        if !localtime_r(&secs, &mut tm).is_null() {
+            let zone = if tm.tm_zone.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(tm.tm_zone)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return TmParts {
+                year: tm.tm_year as i64 + 1900,
+                month: (tm.tm_mon + 1) as u32,
+                day: tm.tm_mday as u32,
+                hour: tm.tm_hour as u32,
+                minute: tm.tm_min as u32,
+                second: tm.tm_sec as u32,
+                wday: tm.tm_wday as u32,
+                yday: tm.tm_yday as u32,
+                gmtoff: tm.tm_gmtoff as i64,
+                zone,
+                epoch: secs,
+                nsec,
+            };
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(mut p) = win_local_parts(secs) {
+            p.nsec = nsec;
+            return p;
+        }
+    }
+    utc_parts(secs, nsec)
+}
+
+/// Convert local wall-clock fields to Unix seconds.
+fn local_to_epoch(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+    let naive = days_from_civil(year, month, day) * 86400
+        + hour as i64 * 3600
+        + minute as i64 * 60
+        + second as i64;
+    let off = local_offset_at(naive);
+    let guess = naive - off;
+    let off2 = local_offset_at(guess);
+    if off2 == off {
+        guess
+    } else {
+        naive - off2
+    }
+}
+
+fn start_of_local_day(t: SystemTime) -> SystemTime {
+    let p = local_time_parts(t);
+    from_epoch_parts(local_to_epoch(p.year, p.month, p.day, 0, 0, 0), 0)
+}
+
+/// Format a UTC offset as `+HHMM` / `-HHMM`.
+fn format_offset_compact(gmtoff: i64) -> String {
+    let sign = if gmtoff < 0 { '-' } else { '+' };
+    let abs = gmtoff.abs();
+    let h = abs / 3600;
+    let m = (abs % 3600) / 60;
+    format!("{sign}{h:02}{m:02}")
+}
+
+/// Format a UTC offset as `+HH` when whole hours, else `+HH:MM`.
+#[cfg(windows)]
+fn format_offset_short(gmtoff: i64) -> String {
+    let sign = if gmtoff < 0 { '-' } else { '+' };
+    let abs = gmtoff.abs();
+    let h = abs / 3600;
+    let m = (abs % 3600) / 60;
+    if m == 0 {
+        format!("{sign}{h:02}")
+    } else {
+        format!("{sign}{h:02}:{m:02}")
+    }
+}
+
+/// ISO-8601 week-based year and week number for a date.
+fn iso_week_parts(year: i64, month: u32, day: u32, wday: u32) -> (i64, u32) {
+    let daynum = days_from_civil(year, month, day);
+    // 0 = Monday .. 6 = Sunday; the week's Thursday decides the ISO year.
+    let monday_idx = ((wday + 6) % 7) as i64;
+    let thursday = daynum + (3 - monday_idx);
+    let (iso_year, _, _) = civil_from_days(thursday);
+    let jan1 = days_from_civil(iso_year, 1, 1);
+    let week = ((thursday - jan1) / 7 + 1) as u32;
+    (iso_year, week)
+}
+
+/// Parse `@EPOCH[.fraction]` seconds since the Unix epoch.
+fn parse_epoch_number(s: &str) -> Option<SystemTime> {
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let secs: i64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().ok()?
+    };
+    let mut nanos: u32 = 0;
+    let mut scale: u32 = 100_000_000;
+    for b in frac_part.bytes().take(9) {
+        nanos += (b - b'0') as u32 * scale;
+        scale /= 10;
+    }
+    Some(if neg {
+        from_epoch_parts(-secs, 0) - std::time::Duration::from_nanos(nanos as u64)
+    } else {
+        from_epoch_parts(secs, nanos)
+    })
+}
+
+struct DateCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> DateCursor<'a> {
+    fn new(s: &'a str) -> Self {
+        DateCursor {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        if self.peek() == Some(c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn digits(&mut self, min: usize, max: usize) -> Option<i64> {
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && self.pos - start < max
+            && self.bytes[self.pos].is_ascii_digit()
+        {
+            self.pos += 1;
+        }
+        if self.pos - start < min {
+            return None;
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse()
+            .ok()
+    }
+    fn skip_spaces(&mut self) {
+        while self.peek() == Some(b' ') {
+            self.pos += 1;
+        }
+    }
+}
+
+/// Parse `HH:MM[:SS[.fraction]]`; returns (hour, minute, second, nanoseconds).
+fn parse_time_part(c: &mut DateCursor) -> Option<(u32, u32, u32, u32)> {
+    let hour = c.digits(1, 2)?;
+    if !c.eat(b':') {
+        return None;
+    }
+    let minute = c.digits(2, 2)?;
+    let mut second = 0i64;
+    let mut nanos = 0u32;
+    if c.eat(b':') {
+        second = c.digits(1, 2)?;
+        if c.eat(b'.') {
+            let start = c.pos;
+            while c.pos < c.bytes.len() && c.bytes[c.pos].is_ascii_digit() {
+                c.pos += 1;
+            }
+            if c.pos == start {
+                return None;
+            }
+            let frac = std::str::from_utf8(&c.bytes[start..c.pos]).ok()?;
+            let mut scale: u32 = 100_000_000;
+            for b in frac.bytes().take(9) {
+                nanos += (b - b'0') as u32 * scale;
+                scale /= 10;
+            }
+        }
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some((hour as u32, minute as u32, second as u32, nanos))
+}
+
+/// Parse an absolute date/time:
+/// `YYYY-MM-DD[( |T)HH:MM[:SS[.frac]]][Z|±HH[:MM]]`, `HH:MM[:SS]` (today),
+/// with optional `/` date separators.
+fn parse_absolute_date(s: &str) -> Option<SystemTime> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    // Time-only forms apply to today's local date.
+    if !trimmed.contains('-') && !trimmed.contains('/') {
+        let mut c = DateCursor::new(trimmed);
+        let (h, mi, sec, nsec) = parse_time_part(&mut c)?;
+        if c.pos != c.bytes.len() {
+            return None;
+        }
+        let today = local_time_parts(SystemTime::now());
+        let epoch = local_to_epoch(today.year, today.month, today.day, h, mi, sec);
+        return Some(from_epoch_parts(epoch, nsec));
+    }
+    let mut c = DateCursor::new(trimmed);
+    let year = c.digits(4, 4)?;
+    if !(c.eat(b'-') || c.eat(b'/')) {
+        return None;
+    }
+    let month = c.digits(1, 2)?;
+    if !(c.eat(b'-') || c.eat(b'/')) {
+        return None;
+    }
+    let day = c.digits(1, 2)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut hour = 0i64;
+    let mut minute = 0i64;
+    let mut second = 0i64;
+    let mut nanos = 0u32;
+    let mut offset: Option<i64> = None;
+    if let Some(ch) = c.peek() {
+        if !matches!(ch, b'T' | b't' | b' ') {
+            return None;
+        }
+        c.pos += 1;
+        let (h, mi, sec, ns) = parse_time_part(&mut c)?;
+        hour = h as i64;
+        minute = mi as i64;
+        second = sec as i64;
+        nanos = ns;
+        c.skip_spaces();
+        match c.peek() {
+            Some(b'Z') | Some(b'z') => {
+                c.pos += 1;
+                offset = Some(0);
+            }
+            Some(b'+') | Some(b'-') => {
+                let sign = if c.peek() == Some(b'-') { -1i64 } else { 1i64 };
+                c.pos += 1;
+                let oh = c.digits(1, 2)?;
+                let mut om = 0i64;
+                if c.eat(b':') || c.peek().is_some_and(|ch| ch != b' ') {
+                    om = c.digits(2, 2)?;
+                }
+                offset = Some(sign * (oh * 3600 + om * 60));
+            }
+            _ => {}
+        }
+        c.skip_spaces();
+    }
+    if c.pos != c.bytes.len() {
+        return None;
+    }
+    let epoch = match offset {
+        Some(off) => {
+            days_from_civil(year, month as u32, day as u32) * 86400
+                + hour * 3600
+                + minute * 60
+                + second
+                - off
+        }
+        None => local_to_epoch(
+            year,
+            month as u32,
+            day as u32,
+            hour as u32,
+            minute as u32,
+            second as u32,
+        ),
+    };
+    Some(from_epoch_parts(epoch, nanos))
+}
+
+/// Parse a date/time specification for `-newerXt` predicates.
+/// Supported: `@EPOCH[.frac]`, `now`, `today`, `yesterday`, `tomorrow`,
+/// `N seconds|minutes|hours|days|weeks|months|years ago`, and absolute forms
+/// `YYYY-MM-DD[( |T)HH:MM[:SS[.frac]]][Z|±HH[:MM]]` and `HH:MM[:SS]`.
+fn parse_date_string(spec: &str) -> Option<SystemTime> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
+        "now" => return Some(SystemTime::now()),
+        "today" => return Some(start_of_local_day(SystemTime::now())),
+        "yesterday" => {
+            return start_of_local_day(SystemTime::now())
+                .checked_sub(std::time::Duration::from_secs(86400));
+        }
+        "tomorrow" => {
+            return start_of_local_day(SystemTime::now())
+                .checked_add(std::time::Duration::from_secs(86400));
+        }
+        _ => {}
+    }
+    if let Some(rest) = s.strip_prefix('@') {
+        return parse_epoch_number(rest);
+    }
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() == 3 && words[2] == "ago" {
+        let n = words[0].parse::<i64>().ok()?;
+        let unit = words[1].trim_end_matches('s');
+        let secs: i64 = match unit {
+            "second" | "sec" => 1,
+            "minute" | "min" => 60,
+            "hour" => 3600,
+            "day" => 86400,
+            "week" => 604800,
+            "month" => 2_592_000,
+            "year" => 31_536_000,
+            _ => return None,
+        };
+        let total = n.checked_mul(secs)?;
+        let now = SystemTime::now();
+        return if total >= 0 {
+            now.checked_sub(std::time::Duration::from_secs(total as u64))
+        } else {
+            now.checked_add(std::time::Duration::from_secs((-total) as u64))
+        };
+    }
+    parse_absolute_date(s)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -2211,7 +2884,7 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                 push_preformatted_num(&mut out, &dev.to_string(), &spec);
             }
             'F' => {
-                let ty = filesystem_type(&meta);
+                let ty = filesystem_type(&meta).unwrap_or_else(|| "unknown".to_string());
                 push_string_field(&mut out, ty.as_bytes(), &spec);
             }
             'H' => push_string_field(&mut out, &cur.start, &spec),
@@ -2228,6 +2901,27 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                 sp.zero = false;
                 push_string_field(&mut out, s.as_bytes(), &sp);
             }
+            'a' | 'c' | 't' => {
+                let field = match d {
+                    'a' => TimeField::Access,
+                    'c' => TimeField::Change,
+                    _ => TimeField::Modify,
+                };
+                let t = file_time(&meta, field).unwrap_or(UNIX_EPOCH);
+                let p = local_time_parts(t);
+                let s = format!(
+                    "{} {} {:>2} {:02}:{:02}:{:02}.{:09}0 {:04}",
+                    weekday_abbr(p.wday),
+                    month_abbr(p.month),
+                    p.day,
+                    p.hour,
+                    p.minute,
+                    p.second,
+                    p.nsec,
+                    p.year
+                );
+                push_string_field(&mut out, s.as_bytes(), &spec);
+            }
             'T' | 'A' | 'C' => {
                 i += 1;
                 if i >= chars.len() {
@@ -2239,33 +2933,89 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                     _ => TimeField::Change,
                 };
                 let t = file_time(&meta, field).unwrap_or(UNIX_EPOCH);
-                let parts = system_time_parts(t);
+                let p = local_time_parts(t);
                 let sub = chars[i];
-                let val: Option<String> = match sub {
-                    '@' => {
-                        let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-                        Some(format!("{}.{:06}", dur.as_secs(), dur.subsec_micros()))
+                let h12 = {
+                    let h = p.hour % 12;
+                    if h == 0 {
+                        12
+                    } else {
+                        h
                     }
-                    'Y' => Some(format!("{:04}", parts.year)),
-                    'm' => Some(format!("{:02}", parts.month)),
-                    'd' => Some(format!("{:02}", parts.day)),
-                    'H' => Some(format!("{:02}", parts.hour)),
-                    'M' => Some(format!("{:02}", parts.minute)),
-                    'S' => Some(format!("{:02}", parts.second)),
-                    'a' => Some(weekday_abbr(parts.epoch)),
-                    'b' => Some(month_abbr(parts.month)),
-                    'j' => Some(format!(
-                        "{:03}",
-                        day_of_year(parts.year, parts.month, parts.day)
+                };
+                let ampm = if p.hour < 12 { "AM" } else { "PM" };
+                let frac = format!("{:09}0", p.nsec);
+                let hms = format!("{:02}:{:02}:{:02}", p.hour, p.minute, p.second);
+                let iso = iso_week_parts(p.year, p.month, p.day, p.wday);
+                let val: Option<String> = match sub {
+                    '@' => Some(format!("{}.{}", p.epoch, frac)),
+                    'Y' => Some(format!("{:04}", p.year)),
+                    'm' => Some(format!("{:02}", p.month)),
+                    'd' => Some(format!("{:02}", p.day)),
+                    'e' => Some(format!("{:>2}", p.day)),
+                    'H' => Some(format!("{:02}", p.hour)),
+                    'k' => Some(format!("{:>2}", p.hour)),
+                    'I' => Some(format!("{:02}", h12)),
+                    'l' => Some(format!("{:>2}", h12)),
+                    'p' => Some(ampm.to_string()),
+                    'M' => Some(format!("{:02}", p.minute)),
+                    'S' => Some(format!("{:02}", p.second)),
+                    'a' => Some(weekday_abbr(p.wday)),
+                    'A' => Some(weekday_full(p.wday)),
+                    'b' | 'h' => Some(month_abbr(p.month)),
+                    'B' => Some(month_full(p.month)),
+                    'j' => Some(format!("{:03}", day_of_year(p.year, p.month, p.day))),
+                    'F' => Some(format!("{:04}-{:02}-{:02}", p.year, p.month, p.day)),
+                    'T' => Some(hms.clone()),
+                    'R' => Some(format!("{:02}:{:02}", p.hour, p.minute)),
+                    'r' => Some(format!("{:02}:{:02}:{:02} {ampm}", h12, p.minute, p.second)),
+                    'D' => Some(format!(
+                        "{:02}/{:02}/{:02}",
+                        p.month,
+                        p.day,
+                        p.year.rem_euclid(100)
                     )),
-                    'F' => Some(format!(
-                        "{:04}-{:02}-{:02}",
-                        parts.year, parts.month, parts.day
+                    'x' => Some(format!("{:02}/{:02}/{:04}", p.month, p.day, p.year)),
+                    'X' => Some(format!(
+                        "{:02}:{:02}:{:02}.{frac} {ampm}",
+                        h12, p.minute, p.second
                     )),
-                    'T' => Some(format!(
-                        "{:02}:{:02}:{:02}",
-                        parts.hour, parts.minute, parts.second
+                    'c' => Some(format!(
+                        "{} {:02} {} {:04} {:02}:{:02}:{:02} {} {}",
+                        weekday_abbr(p.wday),
+                        p.day,
+                        month_abbr(p.month),
+                        p.year,
+                        h12,
+                        p.minute,
+                        p.second,
+                        ampm,
+                        p.zone
                     )),
+                    's' => Some(p.epoch.to_string()),
+                    '+' => Some(format!(
+                        "{:04}-{:02}-{:02}+{hms}.{frac}",
+                        p.year, p.month, p.day
+                    )),
+                    'z' => Some(format_offset_compact(p.gmtoff)),
+                    'Z' => Some(p.zone.clone()),
+                    'u' => Some(if p.wday == 0 {
+                        "7".to_string()
+                    } else {
+                        p.wday.to_string()
+                    }),
+                    'w' => Some(p.wday.to_string()),
+                    'U' => Some(format!("{:02}", (p.yday + 7 - p.wday) / 7)),
+                    'W' => {
+                        let monday_wday = (p.wday + 6) % 7;
+                        Some(format!("{:02}", (p.yday + 7 - monday_wday) / 7))
+                    }
+                    'V' => Some(format!("{:02}", iso.1)),
+                    'G' => Some(format!("{:04}", iso.0)),
+                    'g' => Some(format!("{:02}", iso.0.rem_euclid(100))),
+                    'n' => Some("\n".to_string()),
+                    't' => Some("\t".to_string()),
+                    '%' => Some("%".to_string()),
                     _ => None,
                 };
                 match val {
@@ -2288,10 +3038,42 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
     out
 }
 
-fn weekday_abbr(epoch_secs: i64) -> String {
-    // 1970-01-01 was a Thursday (index 4 with Sunday = 0).
-    let idx = (epoch_secs.div_euclid(86400) + 4).rem_euclid(7) as usize;
-    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][idx].to_string()
+fn weekday_abbr(wday: u32) -> String {
+    const W: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    W.get(wday as usize % 7).unwrap_or(&"???").to_string()
+}
+
+fn weekday_full(wday: u32) -> String {
+    const W: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    W.get(wday as usize % 7).unwrap_or(&"???").to_string()
+}
+
+fn month_full(month: u32) -> String {
+    const M: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    M.get(month.saturating_sub(1) as usize)
+        .unwrap_or(&"???")
+        .to_string()
 }
 
 fn month_abbr(month: u32) -> String {
@@ -2313,21 +3095,53 @@ fn day_of_year(year: i64, month: u32, day: u32) -> u32 {
         + if leap && month > 2 { 1 } else { 0 }
 }
 
+/// Escape a path the way GNU find's `-ls` does: C-style escapes for control
+/// characters, backslash, space and double quote, `\OOO` for other
+/// non-printable or non-ASCII bytes, printable ASCII unchanged.
+fn ls_escape(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for &b in raw {
+        match b {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b' ' => out.extend_from_slice(b"\\ "),
+            b'"' => out.extend_from_slice(b"\\\""),
+            0x08 => out.extend_from_slice(b"\\b"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b if (0x20..=0x7e).contains(&b) => out.push(b),
+            _ => out.extend_from_slice(format!("\\{b:03o}").as_bytes()),
+        }
+    }
+    out
+}
+
 fn format_ls(ctx: &Ctx, cur: &Current) -> Vec<u8> {
     let meta = cur.meta(&ctx.cfg);
     let (_, ino) = dev_ino(&meta);
     // GNU `find -ls` reports disk usage in 1K blocks, derived from st_blocks.
     let kblocks = blocks_512(&meta).div_ceil(2);
-    let mt = meta.modified().ok().map(system_time_parts);
+    let now_secs = epoch_parts(SystemTime::now()).0;
+    let mt = meta.modified().ok().map(local_time_parts);
     let date = match mt {
-        Some(p) => format!(
-            "{} {:>2} {:02}:{:02}",
-            month_abbr(p.month),
-            p.day,
-            p.hour,
-            p.minute
-        ),
-        None => "??? ?? ??:??".to_string(),
+        Some(p) => {
+            // GNU -ls shows HH:MM for timestamps within the last six months
+            // (not in the future), and the year otherwise.
+            let recent = p.epoch <= now_secs && p.epoch >= now_secs - 15_778_476;
+            if recent {
+                format!(
+                    "{} {:>2} {:02}:{:02}",
+                    month_abbr(p.month),
+                    p.day,
+                    p.hour,
+                    p.minute
+                )
+            } else {
+                format!("{} {:>2}  {:>4}", month_abbr(p.month), p.day, p.year)
+            }
+        }
+        None => "??? ?? ????".to_string(),
     };
     let owner = {
         #[cfg(unix)]
@@ -2374,11 +3188,11 @@ fn format_ls(ctx: &Ctx, cur: &Current) -> Vec<u8> {
         date,
     )
     .into_bytes();
-    out.extend_from_slice(&cur.raw);
+    out.extend_from_slice(&ls_escape(&cur.raw));
     if cur.lstat.file_type().is_symlink() {
         if let Ok(t) = fs::read_link(&cur.path) {
             out.extend_from_slice(b" -> ");
-            out.extend_from_slice(&os_bytes(t.as_os_str()));
+            out.extend_from_slice(&ls_escape(&os_bytes(t.as_os_str())));
         }
     }
     out.push(b'\n');
@@ -2497,7 +3311,7 @@ fn dev_major_minor(dev: u64) -> (u32, u32) {
 
 /// Filesystem type for a file, from `/proc/self/mountinfo` on Linux.
 /// Falls back to `"unknown"` when the device is not listed or on other platforms.
-fn filesystem_type(meta: &Metadata) -> String {
+fn filesystem_type(meta: &Metadata) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
@@ -2534,15 +3348,12 @@ fn filesystem_type(meta: &Metadata) -> String {
             map
         });
         let (maj, min) = dev_major_minor(meta.dev());
-        table
-            .get(&(maj, min))
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string())
+        table.get(&(maj, min)).cloned()
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = meta;
-        "unknown".to_string()
+        None
     }
 }
 
@@ -2625,9 +3436,60 @@ mod tests {
 
     #[test]
     fn date_parts_epoch() {
-        let p = system_time_parts(UNIX_EPOCH);
-        assert_eq!((p.year, p.month, p.day), (1970, 1, 1));
-        assert_eq!(weekday_abbr(0), "Thu");
+        let p = utc_parts(0, 0);
+        assert_eq!(
+            (p.year, p.month, p.day, p.hour, p.minute, p.second),
+            (1970, 1, 1, 0, 0, 0)
+        );
+        assert_eq!((p.wday, p.yday), (4, 0));
+        assert_eq!(weekday_abbr(p.wday), "Thu");
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2020, 1, 1), 18262);
+        assert_eq!(civil_from_days(18262), (2020, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
+
+    #[test]
+    fn parse_iso_dates_and_epochs() {
+        assert_eq!(
+            parse_date_string("@1000000000"),
+            Some(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        );
+        assert_eq!(parse_date_string("1970-01-01T00:00:00Z"), Some(UNIX_EPOCH));
+        assert_eq!(
+            parse_date_string("2020-01-02T03:04:05+00:00"),
+            Some(
+                UNIX_EPOCH
+                    + std::time::Duration::from_secs(
+                        (days_from_civil(2020, 1, 2) * 86400 + 3 * 3600 + 4 * 60 + 5) as u64
+                    )
+            )
+        );
+        let t = parse_date_string("2020-01-02 03:04:05.5").unwrap();
+        let (secs, nsec) = epoch_parts(t);
+        let p = local_time_parts(t);
+        assert_eq!(
+            (p.year, p.month, p.day, p.hour, p.minute, p.second, nsec),
+            (2020, 1, 2, 3, 4, 5, 500_000_000)
+        );
+        // round-trips through the local timezone
+        assert_eq!(local_to_epoch(2020, 1, 2, 3, 4, 5), secs);
+        assert!(parse_date_string("not-a-date").is_none());
+        assert!(parse_date_string("2020-13-40").is_none());
+    }
+
+    #[test]
+    fn symbolic_perm_modes() {
+        assert_eq!(parse_symbolic_mode("u=rw"), Some(0o600));
+        assert_eq!(parse_symbolic_mode("u=rw,g=r,o=r"), Some(0o644));
+        assert_eq!(parse_symbolic_mode("a=r"), Some(0o444));
+        assert_eq!(parse_symbolic_mode("u+w"), Some(0o200));
+        assert_eq!(parse_symbolic_mode("go+x"), Some(0o011));
+        assert_eq!(parse_symbolic_mode("u+s"), Some(0o4000));
+        assert_eq!(parse_symbolic_mode("+t"), Some(0o1000));
+        assert_eq!(parse_symbolic_mode("u=rwx,g=rx,o="), Some(0o750));
+        assert!(parse_symbolic_mode("u+q").is_none());
+        assert!(parse_symbolic_mode("").is_none());
     }
 
     #[test]
