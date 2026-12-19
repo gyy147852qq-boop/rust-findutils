@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion
-- 18 unit tests + 26–30 end-to-end CLI tests + a differential test script against GNU findutils
+- 18 unit tests + 26–34 end-to-end CLI tests + a differential test script against GNU findutils (75+ cases)
 
 ## Prebuilt binaries
 
@@ -72,8 +72,9 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | `-mmin N` / `-amin` / `-cmin` | Same, in minutes |
 | `-newer FILE` / `-anewer` / `-cnewer` | Modification / access / change time newer than `FILE` (sub-second precision) |
 | `-uid N` / `-gid N` | Numeric owner / group id with comparison prefixes |
-| `-user NAME` / `-group NAME` | Numeric uid/gid only (see Limitations) |
-| `-nouser` / `-nogroup` | Always false (no passwd/group database lookups) |
+| `-user NAME` / `-group NAME` | Match owner / group by name (from `/etc/passwd` / `/etc/group`) or numeric id; unknown names are an error |
+| `-nouser` / `-nogroup` | True when the file's uid / gid has no entry in `/etc/passwd` / `/etc/group` |
+| `-fstype TYPE` | Match the filesystem type of the file (Linux: from `/proc/self/mountinfo`; `unknown` when not listed) |
 | `-perm [-/]MODE` | Permission bits (octal): exact, `-MODE` all bits set, `/MODE` any bit set |
 | `-links [+-]N` | Hard link count (Unix) |
 | `-inum [+-]N` / `-samefile FILE` | Inode number / same inode (Unix) |
@@ -86,13 +87,13 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | Action | Description |
 | --- | --- |
 | `-print` / `-print0` | Print path followed by newline / NUL (default action when no other action is given) |
-| `-printf FORMAT` | Formatted output: `%p %f %h %P %s %m %M %y %Y %l %d %i %n %u %g %b %k`, `%T@ %TY %Tm %Td %TH %TM %TS %Ta %Tb %Tj %TF %TT` (also `%A*`/`%C*`), escapes `\n \t \0 \xHH`/octal, `\c`; supports printf-style flags/width/precision such as `%10s`, `%-10f`, `%.3f`, `%06d`, `%+d`, `%#m` |
+| `-printf FORMAT` | Formatted output: `%p %f %h %P %s %m %M %y %Y %l %d %i %n %u %g %U %G %b %k %D %F %H %S`, `%T@ %TY %Tm %Td %TH %TM %TS %Ta %Tb %Tj %TF %TT` (also `%A*`/`%C*`), escapes `\n \t \0 \xHH`/octal, `\c`; supports printf-style flags/width/precision such as `%10s`, `%-10f`, `%.3f`, `%06d`, `%+d`, `%#m`, `%8S`. `%u`/`%g` print owner/group names, `%U`/`%G` numeric ids, `%D` device number, `%F` filesystem type, `%H` the starting point, `%S` sparseness (`blocks*512/size`, C `%g` formatting) |
 | `-fprint FILE` / `-fprint0 FILE` / `-fprintf FILE FORMAT` | Write results to a file (truncated on first write) |
-| `-ls` | `ls -dils`-style listing; on Unix the block count is the real allocated disk usage (`st_blocks`, shown in 1K units like GNU `find -ls`) |
+| `-ls` | `ls -dils`-style listing with GNU column layout: inode, 1K blocks from `st_blocks`, mode, links, owner/group names, size, timestamp and path |
 | `-delete` | Delete matched entries (implies `-depth`; non-empty directories are reported as errors) |
 | `-exec CMD ... \;` | Run command once per matched file, replacing every occurrence of `{}` |
 | `-exec CMD ... {} +` | Run command once with as many matched files as possible appended at `{}` (batched, ~100 KB cap) |
-| `-execdir` / `-ok` / `-okdir` | Same as `-exec`, running in the file's directory with `./basename`; `-ok*` asks for confirmation |
+| `-execdir` / `-ok` / `-okdir` | Same as `-exec`, running in the file's directory with `./basename`; `-ok*` asks for confirmation; like GNU find, `-execdir` refuses to run when `PATH` contains `.`, an empty entry or a relative path |
 | `-prune` | Do not descend into the current directory (no-op under `-depth`) |
 | `-quit` | Stop traversal immediately (exit status 0) |
 
@@ -163,7 +164,7 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 18 unit tests + CLI tests: 26 on Windows, 29 on macOS, 30 on Linux
+cargo test              # 18 unit tests + CLI tests: 26 on Windows, 32 on macOS, 34 on Linux
 bash scripts/compare-gnu.sh   # differential test against GNU findutils (Linux/macOS/WSL/Git-Bash)
 ```
 
@@ -172,15 +173,14 @@ The differential script builds a fixture tree, runs the same command lines throu
 ## Limitations / Differences from GNU findutils
 
 - `-regex` / `-iregex` use a built-in extended-regex subset (`. ^ $ * + ? | () [] [^] \d \w \s`), not the full Emacs regex syntax GNU find uses by default.
-- `-user NAME` / `-group NAME` accept numeric ids only (no `getpwnam`/`getgrnam` in a zero-dependency build); `-nouser`/`-nogroup`/`-fstype` always return false.
+- `-user NAME` / `-group NAME` and `-nouser` / `-nogroup` read `/etc/passwd` and `/etc/group` directly (no NSS/LDAP/AD lookup) in this zero-dependency build; on non-Unix platforms they never match.
 - `-perm` on Windows approximates mode bits from the read-only flag (files `444`/`666`, directories `777`).
 - `-daystart` truncates the current time to the UTC day boundary instead of local midnight.
-- `-printf` supports the common directives listed above; GNU's floating-point/scientific conversions, `%Z`, `%S` etc. are not implemented. Width/precision/flags follow C `printf` semantics for integer and string directives.
-- `-ls` prints a simplified `ls -dils` line (numeric uid/gid only, no owner/group names); block counts on Unix come from `st_blocks` (`%b` = 512-byte blocks, `%k` = 1K blocks), and fall back to size-rounded-up blocks on non-Unix platforms.
+- `-fstype` resolves the filesystem type on Linux via `/proc/self/mountinfo` (by device major:minor); other platforms, and devices not listed there, report `unknown`.
+- `-printf` supports the directives listed above; GNU's other floating-point/scientific conversions and `%Z` are not implemented. Width/precision/flags follow C `printf` semantics for integer, string and `%S` directives.
+- `-ls` prints a GNU-sized `ls -dils` line with owner/group names, but timestamps are UTC (no local timezone database), whereas GNU `-ls` shows local time. Block counts on Unix come from `st_blocks` (`%b` = 512-byte blocks, `%k` = 1K blocks), and fall back to size-rounded-up blocks on non-Unix platforms.
 - On Unix, `-print`, `-print0`, `-printf`, `-ls`, `-fprint*`, `-exec*` and `-delete` operate on raw path bytes, so non-UTF-8 file names survive round trips; pattern matching (`-name`, `-path`, `-regex`, ...) and ordering still use a lossy UTF-8 view, and non-UTF-8 *command-line arguments* (starting points, patterns) are converted lossily at startup.
-- `-fstype` and filesystem-type checks are not implemented (always false).
 - `-ok`/`-okdir`/`-p` read confirmation from the terminal (`/dev/tty` / `CONIN$`), falling back to "no" when unavailable.
-- `-execdir` does not perform GNU's `PATH` safety checks for relative `.` entries.
 - `-O` optimization levels and `-D` debug options are accepted and ignored.
 - xargs `-s` accounting is a byte-count approximation of GNU's `execvp` `ARG_MAX` accounting; it is deterministic but may split batches slightly differently.
 

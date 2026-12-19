@@ -828,3 +828,169 @@ fn find_help_and_version() {
     assert!(text.contains("Usage: find"), "{text}");
     assert!(text.contains("-printf"), "{text}");
 }
+
+#[cfg(unix)]
+fn id_output(flag: &str) -> String {
+    let o = Command::new("id").arg(flag).output().unwrap();
+    assert!(o.status.success());
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn find_user_and_group_names_resolve_against_id_database() {
+    let user = id_output("-un");
+    let uid = id_output("-u");
+    let group = id_output("-gn");
+    let gid = id_output("-g");
+
+    let t = TempTree::new("ids");
+    t.file("owned.txt", "x");
+
+    let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-user", &user]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("owned.txt"),
+        "stdout={}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+
+    // Leading-zero decimal uids are parsed as numbers, like GNU find.
+    let padded = format!("00{uid}");
+    let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-user", &padded]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("owned.txt"));
+
+    let o = run_find(&[&t.root_s(), "-name", "owned.txt", "-group", &group]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("owned.txt"));
+
+    // %u/%g print names, %U/%G print numbers.
+    let o = run_find(&[&t.s("owned.txt"), "-printf", "%u|%g|%U|%G"]);
+    assert!(o.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim_end(),
+        format!("{user}|{group}|{uid}|{gid}")
+    );
+
+    // -ls shows owner and group names.
+    let o = run_find(&[&t.s("owned.txt"), "-ls"]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    assert_eq!(fields.get(4).copied(), Some(user.as_str()), "{text}");
+    assert_eq!(fields.get(5).copied(), Some(group.as_str()), "{text}");
+
+    // Unknown names are an error, as with GNU find.
+    let o = run_find(&[&t.root_s(), "-user", "nosuchuserxyz"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("nosuchuserxyz"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = run_find(&[&t.root_s(), "-group", "nosuchgroupxyz"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+
+    // -nouser is the complement of the id database: a freshly created file is owned.
+    let o = run_find(&[&t.root_s(), "-nouser"]);
+    assert!(o.status.success());
+    assert!(o.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn find_printf_device_start_and_sparseness() {
+    use std::os::unix::fs::MetadataExt;
+
+    let t = TempTree::new("printf-meta");
+    t.file("empty.bin", "");
+    t.file("data.bin", "hello");
+
+    let root_s = t.root_s();
+    let o = run_find(&[&root_s, "-name", "data.bin", "-printf", "%H|%D|%S"]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    let parts: Vec<&str> = text.trim_end().split('|').collect();
+    assert_eq!(parts.len(), 3, "{text}");
+    assert_eq!(parts[0], root_s.as_str());
+    let meta = fs::metadata(t.path("data.bin")).unwrap();
+    assert_eq!(parts[1], meta.dev().to_string());
+    let ratio: f64 = parts[2].parse().expect("numeric %S");
+    assert!(ratio > 0.0, "{text}");
+
+    // %S for an empty file is defined as 1 by GNU find.
+    let o = run_find(&[&t.s("empty.bin"), "-printf", "%S|%8S|%.3S"]);
+    assert!(o.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim_end(),
+        "1|       1|1"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn find_fstype_filter_matches_printf() {
+    let t = TempTree::new("fstype");
+    t.file("f.bin", "x");
+    let o = run_find(&[&t.s("f.bin"), "-printf", "%F"]);
+    assert!(o.status.success());
+    let ty = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert!(!ty.is_empty());
+
+    let o = run_find(&[&t.s("f.bin"), "-fstype", &ty]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("f.bin"));
+
+    // Unknown filesystem types simply never match, without an error.
+    let o = run_find(&[&t.s("f.bin"), "-fstype", "nosuchfs"]);
+    assert!(o.status.success());
+    assert!(o.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn find_execdir_rejects_unsafe_path() {
+    let t = TempTree::new("execdir-path");
+    t.file("f.txt", "x");
+
+    for unsafe_path in ["/usr/bin:.", "/usr/bin:", "/usr/bin:rel"] {
+        let o = Command::new(FIND)
+            .env("PATH", unsafe_path)
+            .arg(&t.root)
+            .args(["-name", "f.txt", "-execdir", "echo", "{}", ";"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(1),
+            "PATH={unsafe_path} stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(o.stdout.is_empty(), "PATH={unsafe_path}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("PATH"),
+            "PATH={unsafe_path} stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    let o = Command::new(FIND)
+        .env("PATH", "/usr/bin:/bin")
+        .arg(&t.root)
+        .args(["-name", "f.txt", "-execdir", "echo", "{}", ";"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o.stdout).contains("f.txt"));
+}

@@ -114,6 +114,11 @@ compare "mmin -5"                         "$T" -name a.txt -mmin -5
 compare "newer"                           "$T" -newer "$T/a.txt" -type f
 compare "perm -644"                       "$T" -name a.txt -perm -644
 compare "uid"                             "$T" -uid "$(id -u)"
+compare "user by name"                    "$T" -user "$(id -un)"
+compare "group by name"                   "$T" -group "$(id -gn)"
+compare "user numeric"                    "$T" -user "$(id -u)"
+compare "nouser"                          "$T" -nouser
+compare "nogroup"                         "$T" -nogroup
 compare "links 1"                         "$T" -type f -links 1
 compare "print0"                          "$T" -name '*.txt' -print0
 compare "printf %f|%y|%s"                 "$T" -type f -printf '%f|%y|%s|%d\n'
@@ -123,6 +128,10 @@ compare "printf width+prec"               "$T" -type f -printf '[%10s][%-10s][%.
 compare "printf %M|%m width"              "$T" -name a.txt -printf '[%-12M][%4m][%#m]\n'
 compare "printf %b|%k"                    "$T" -type f -printf '%b|%k\n'
 compare "printf %h|%P width"              "$T" -name d.txt -printf '[%h][%.4P]\n'
+compare "printf identity"                 "$T" -type f -printf '%f|%D|%F|%H|%S|%u|%g|%U|%G\n'
+compare "printf %S width+prec"            "$T" -type f -printf '[%8S][%.3S][%-8S][%10.2S]\n'
+compare "fstype unknown"                  "$T" -name a.txt -fstype unknown
+compare "fstype nosuchfs"                 "$T" -name a.txt -fstype nosuchfs
 compare "exec ; echo"                     "$T" -name '*.log' -exec echo ITEM {} ';'
 compare "exec + echo"                     "$T" -name '*.log' -exec echo BATCH {} +
 compare "execdir ; pwd"                   "$T" -name c.txt -execdir pwd ';'
@@ -131,6 +140,18 @@ if [ -f "$CMP_TMP.fp" ]; then rm -f "$CMP_TMP.fp"; fi
 compare "quit"                            "$T" -name a.txt -print -quit
 compare "true/false"                      "$T" -name a.txt -true -o -name b.log -false
 compare "missing path exit code"          "$TMP/does-not-exist"
+
+# -execdir must refuse a PATH containing the current directory or relative entries.
+OLD_PATH="$PATH"
+PATH="/usr/bin:."
+export PATH
+compare "execdir unsafe PATH dot"         "$T" -name a.txt -execdir echo {} ';'
+PATH="/usr/bin:rel"
+export PATH
+compare "execdir unsafe PATH relative"    "$T" -name a.txt -execdir echo {} ';'
+PATH="$OLD_PATH"
+export PATH
+compare "execdir safe absolute PATH"      "$T" -name c.txt -execdir pwd ';'
 
 # xargs differential tests
 compare_xargs() {

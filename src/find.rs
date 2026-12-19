@@ -149,10 +149,11 @@ pub enum Leaf {
     },
     Uid(Cmp, i64),
     Gid(Cmp, i64),
-    User(String),
-    Group(String),
+    User(u32),
+    Group(u32),
     Nouser,
     Nogroup,
+    Fstype(String),
     Perm {
         mode: u32,
         kind: PermKind,
@@ -372,11 +373,6 @@ impl ParserState {
         if tok == "-noleaf" || tok == "-warn" || tok == "-nowarn" {
             return Ok(Expr::Leaf(Leaf::True));
         }
-        if tok == "-fstype" {
-            let _ = self.take_arg(&tok)?;
-            return Ok(Expr::Leaf(Leaf::False));
-        }
-
         if !tok.starts_with('-') {
             return Err(format!("paths must precede expression: `{tok}'"));
         }
@@ -478,8 +474,21 @@ impl ParserState {
                     reference: t,
                 }
             }
-            "-user" => Leaf::User(self.take_arg(&tok)?),
-            "-group" => Leaf::Group(self.take_arg(&tok)?),
+            "-user" => {
+                let spec = self.take_arg(&tok)?;
+                Leaf::User(
+                    resolve_user(&spec)
+                        .ok_or_else(|| format!("'{spec}' is not the name of a known user"))?,
+                )
+            }
+            "-group" => {
+                let spec = self.take_arg(&tok)?;
+                Leaf::Group(
+                    resolve_group(&spec)
+                        .ok_or_else(|| format!("'{spec}' is not the name of an existing group"))?,
+                )
+            }
+            "-fstype" => Leaf::Fstype(self.take_arg(&tok)?),
             "-uid" => {
                 let spec = self.take_arg(&tok)?;
                 let (cmp, rest) = parse_cmp_prefix(&spec)?;
@@ -761,6 +770,8 @@ struct Current {
     /// Raw path bytes as they should be printed: on Unix this preserves
     /// non-UTF-8 file names byte-for-byte; on Windows it equals `display`.
     raw: Vec<u8>,
+    /// Starting point this entry was reached from (`%H`), as raw bytes.
+    start: Vec<u8>,
     depth: usize,
     lstat: Metadata,
     followed: RefCell<Option<Option<Metadata>>>,
@@ -1231,6 +1242,7 @@ fn walk_root(ctx: &Ctx, expr: &Expr, root: &str, follow_arg: bool) {
         path,
         root.to_string(),
         root.as_bytes().to_vec(),
+        root.as_bytes().to_vec(),
         0,
         lstat,
         Some(m),
@@ -1258,6 +1270,7 @@ fn process(
     path: PathBuf,
     display: String,
     raw: Vec<u8>,
+    start: Vec<u8>,
     depth: usize,
     lstat: Metadata,
     descend_meta: Option<Metadata>,
@@ -1282,6 +1295,7 @@ fn process(
         path: path.clone(),
         display: display.clone(),
         raw: raw.clone(),
+        start: start.clone(),
         depth,
         lstat: lstat.clone(),
         followed: RefCell::new(None),
@@ -1336,6 +1350,7 @@ fn process(
                         child_path,
                         child_display,
                         child_raw,
+                        start.clone(),
                         depth + 1,
                         child_lstat,
                         child_descend,
@@ -1357,6 +1372,7 @@ fn process(
             path,
             display,
             raw,
+            start,
             depth,
             lstat,
             followed: RefCell::new(None),
@@ -1489,36 +1505,64 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
                 false
             }
         }
-        Leaf::User(name) => {
+        Leaf::User(uid) => {
             let m = cur.meta(&ctx.cfg);
             let _ = m;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                // Numeric uid only (no libc passwd lookups in this zero-dependency build).
-                name.parse::<u32>().map(|v| v == m.uid()).unwrap_or(false)
+                m.uid() == *uid
             }
             #[cfg(not(unix))]
             {
-                let _ = name;
+                let _ = uid;
                 false
             }
         }
-        Leaf::Group(name) => {
+        Leaf::Group(gid) => {
             let m = cur.meta(&ctx.cfg);
             let _ = m;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                name.parse::<u32>().map(|v| v == m.gid()).unwrap_or(false)
+                m.gid() == *gid
             }
             #[cfg(not(unix))]
             {
-                let _ = name;
+                let _ = gid;
                 false
             }
         }
-        Leaf::Nouser | Leaf::Nogroup => false,
+        Leaf::Nouser => {
+            let m = cur.meta(&ctx.cfg);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                uid_name(m.uid()).is_none()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = m;
+                false
+            }
+        }
+        Leaf::Nogroup => {
+            let m = cur.meta(&ctx.cfg);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                gid_name(m.gid()).is_none()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = m;
+                false
+            }
+        }
+        Leaf::Fstype(ty) => {
+            let m = cur.meta(&ctx.cfg);
+            filesystem_type(&m) == *ty
+        }
         Leaf::Perm { mode, kind } => {
             let m = cur.meta(&ctx.cfg);
             let fmode = unix_mode(&m);
@@ -1685,6 +1729,16 @@ fn secs_between(earlier: SystemTime, later: SystemTime) -> i128 {
 }
 
 fn eval_exec(act: &ExecAction, ctx: &Ctx, cur: &Current) -> bool {
+    if act.dir {
+        if let Some(msg) = execdir_path_violation() {
+            if !ctx.had_error.get() {
+                let _ = writeln!(io::stderr(), "find: {msg}");
+            }
+            ctx.had_error.set(true);
+            ctx.quit.set(true);
+            return false;
+        }
+    }
     if act.plus {
         let target: OsString = if act.dir {
             let parent = cur
@@ -2121,10 +2175,29 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                 push_preformatted_num(&mut out, &blocks_512(&meta).div_ceil(2).to_string(), &spec)
             }
             'u' | 'g' => {
+                let name = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if d == 'u' {
+                            uid_display(meta.uid())
+                        } else {
+                            gid_display(meta.gid())
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = &meta;
+                        "0".to_string()
+                    }
+                };
+                push_string_field(&mut out, name.as_bytes(), &spec);
+            }
+            'U' | 'G' => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
-                    let v = if d == 'u' { meta.uid() } else { meta.gid() };
+                    let v = if d == 'U' { meta.uid() } else { meta.gid() };
                     push_preformatted_num(&mut out, &v.to_string(), &spec);
                 }
                 #[cfg(not(unix))]
@@ -2132,6 +2205,28 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                     let _ = &meta;
                     push_preformatted_num(&mut out, "0", &spec);
                 }
+            }
+            'D' => {
+                let dev = dev_id(&meta).unwrap_or(0);
+                push_preformatted_num(&mut out, &dev.to_string(), &spec);
+            }
+            'F' => {
+                let ty = filesystem_type(&meta);
+                push_string_field(&mut out, ty.as_bytes(), &spec);
+            }
+            'H' => push_string_field(&mut out, &cur.start, &spec),
+            'S' => {
+                let size = meta.len();
+                let ratio = if size == 0 {
+                    1.0
+                } else {
+                    (blocks_512(&meta) * 512) as f64 / size as f64
+                };
+                let s = format_g(ratio, spec.prec.unwrap_or(6));
+                let mut sp = spec;
+                sp.prec = None;
+                sp.zero = false;
+                push_string_field(&mut out, s.as_bytes(), &sp);
             }
             'T' | 'A' | 'C' => {
                 i += 1;
@@ -2234,35 +2329,47 @@ fn format_ls(ctx: &Ctx, cur: &Current) -> Vec<u8> {
         ),
         None => "??? ?? ??:??".to_string(),
     };
-    let (uid, gid) = {
+    let owner = {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            (meta.uid(), meta.gid())
+            uid_display(meta.uid())
         }
         #[cfg(not(unix))]
         {
-            (0u32, 0u32)
+            "0".to_string()
+        }
+    };
+    let group = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            gid_display(meta.gid())
+        }
+        #[cfg(not(unix))]
+        {
+            "0".to_string()
+        }
+    };
+    let nlink = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.nlink()
+        }
+        #[cfg(not(unix))]
+        {
+            1u64
         }
     };
     let mut out = format!(
-        "{:>7} {:>6} {} {:>3} {:>5} {:>5} {:>8} {} ",
+        "{:>9} {:>6} {} {:>3} {:<8} {:<8} {:>8} {} ",
         ino,
         kblocks,
         mode_string(&meta),
-        {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                meta.nlink()
-            }
-            #[cfg(not(unix))]
-            {
-                1u64
-            }
-        },
-        uid,
-        gid,
+        nlink,
+        owner,
+        group,
         meta.len(),
         date,
     )
@@ -2276,6 +2383,240 @@ fn format_ls(ctx: &Ctx, cur: &Current) -> Vec<u8> {
     }
     out.push(b'\n');
     out
+}
+
+/// Parse `/etc/passwd` or `/etc/group` style colon-separated id databases.
+#[cfg(unix)]
+fn parse_id_database(path: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    if let Ok(content) = fs::read_to_string(path) {
+        for line in content.lines() {
+            let mut parts = line.split(':');
+            let name = parts.next().unwrap_or("");
+            if parts.next().is_none() {
+                continue;
+            }
+            if let Some(id) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                if !name.is_empty() && !name.starts_with('+') && !name.starts_with('-') {
+                    out.push((name.to_string(), id));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn passwd_database() -> &'static Vec<(String, u32)> {
+    static DB: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    DB.get_or_init(|| parse_id_database("/etc/passwd"))
+}
+
+#[cfg(unix)]
+fn group_database() -> &'static Vec<(String, u32)> {
+    static DB: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    DB.get_or_init(|| parse_id_database("/etc/group"))
+}
+
+#[cfg(unix)]
+fn uid_name(uid: u32) -> Option<&'static str> {
+    passwd_database()
+        .iter()
+        .find(|(_, id)| *id == uid)
+        .map(|(name, _)| name.as_str())
+}
+
+#[cfg(unix)]
+fn gid_name(gid: u32) -> Option<&'static str> {
+    group_database()
+        .iter()
+        .find(|(_, id)| *id == gid)
+        .map(|(name, _)| name.as_str())
+}
+
+#[cfg(unix)]
+fn uid_display(uid: u32) -> String {
+    uid_name(uid)
+        .map(str::to_string)
+        .unwrap_or_else(|| uid.to_string())
+}
+
+#[cfg(unix)]
+fn gid_display(gid: u32) -> String {
+    gid_name(gid)
+        .map(str::to_string)
+        .unwrap_or_else(|| gid.to_string())
+}
+
+/// Resolve a `-user` argument: all-digit strings are numeric uids, otherwise
+/// the name is looked up in `/etc/passwd`.
+fn resolve_user(spec: &str) -> Option<u32> {
+    if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit()) {
+        return spec.parse::<u32>().ok();
+    }
+    #[cfg(unix)]
+    {
+        passwd_database()
+            .iter()
+            .find(|(name, _)| name == spec)
+            .map(|(_, id)| *id)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = spec;
+        None
+    }
+}
+
+/// Resolve a `-group` argument like `resolve_user`, using `/etc/group`.
+fn resolve_group(spec: &str) -> Option<u32> {
+    if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit()) {
+        return spec.parse::<u32>().ok();
+    }
+    #[cfg(unix)]
+    {
+        group_database()
+            .iter()
+            .find(|(name, _)| name == spec)
+            .map(|(_, id)| *id)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = spec;
+        None
+    }
+}
+
+/// Map a Linux `dev_t` to `(major, minor)` using glibc's encoding.
+#[cfg(target_os = "linux")]
+fn dev_major_minor(dev: u64) -> (u32, u32) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    (major as u32, minor as u32)
+}
+
+/// Filesystem type for a file, from `/proc/self/mountinfo` on Linux.
+/// Falls back to `"unknown"` when the device is not listed or on other platforms.
+fn filesystem_type(meta: &Metadata) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        static MOUNTS: std::sync::OnceLock<HashMap<(u32, u32), String>> =
+            std::sync::OnceLock::new();
+        let table = MOUNTS.get_or_init(|| {
+            let mut map = HashMap::new();
+            if let Ok(content) = fs::read_to_string("/proc/self/mountinfo") {
+                for line in content.lines() {
+                    let mut fields = line.split_whitespace();
+                    let _id = fields.next();
+                    let _parent = fields.next();
+                    let dev_field = match fields.next() {
+                        Some(d) => d,
+                        None => continue,
+                    };
+                    let (maj, min) = match dev_field.split_once(':') {
+                        Some((a, b)) => (a.parse::<u32>().ok(), b.parse::<u32>().ok()),
+                        None => (None, None),
+                    };
+                    let (maj, min) = match (maj, min) {
+                        (Some(a), Some(b)) => (a, b),
+                        _ => continue,
+                    };
+                    // After the optional fields comes a lone "-" token, then the fs type.
+                    let rest: Vec<&str> = fields.collect();
+                    if let Some(pos) = rest.iter().position(|&t| t == "-") {
+                        if let Some(ty) = rest.get(pos + 1) {
+                            map.entry((maj, min)).or_insert_with(|| (*ty).to_string());
+                        }
+                    }
+                }
+            }
+            map
+        });
+        let (maj, min) = dev_major_minor(meta.dev());
+        table
+            .get(&(maj, min))
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = meta;
+        "unknown".to_string()
+    }
+}
+
+/// Format a floating-point number like C's `%g` with the given precision.
+fn format_g(value: f64, prec: usize) -> String {
+    let prec = prec.max(1);
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    if !value.is_finite() {
+        return if value.is_nan() {
+            "nan".to_string()
+        } else if value > 0.0 {
+            "inf".to_string()
+        } else {
+            "-inf".to_string()
+        };
+    }
+    let mut exp = value.abs().log10().floor() as i32;
+    // Rounding can bump the exponent (e.g. 9.999999 -> 10): read it back from
+    // the rounded scientific representation.
+    let rounded = format!("{:.*e}", prec - 1, value);
+    if let Some((_, e)) = rounded.split_once('e') {
+        if let Ok(e2) = e.parse::<i32>() {
+            exp = e2;
+        }
+    }
+    if exp < -4 || exp >= prec as i32 {
+        let mantissa = value / 10f64.powi(exp);
+        let mut m = format!("{:.*}", prec - 1, mantissa);
+        if m.contains('.') {
+            while m.ends_with('0') {
+                m.pop();
+            }
+            if m.ends_with('.') {
+                m.pop();
+            }
+        }
+        format!("{m}e{exp:+03}")
+    } else {
+        let decimals = (prec as i32 - 1 - exp).max(0) as usize;
+        let mut s = format!("{value:.decimals$}");
+        if s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.ends_with('.') {
+                s.pop();
+            }
+        }
+        s
+    }
+}
+
+/// Check `PATH` for entries that make `-execdir` unsafe, mirroring GNU find:
+/// any empty component or relative path (including `.`) is rejected.
+fn execdir_path_violation() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let path = std::env::var_os("PATH")?;
+        for comp in path.to_string_lossy().split(':') {
+            if comp.is_empty() || comp == "." {
+                return Some("The current directory is included in the PATH environment variable, which is insecure in combination with the -execdir action of find.  Please remove that entry from $PATH".to_string());
+            }
+            if !comp.starts_with('/') {
+                return Some(format!("The relative path '{comp}' is included in the PATH environment variable, which is insecure in combination with the -execdir action of find.  Please remove that entry from $PATH"));
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]
