@@ -516,7 +516,12 @@ impl ParserState {
                     })?,
                     Some(field) => {
                         let meta = fs::metadata(&arg).map_err(|e| format!("'{arg}': {e}"))?;
-                        match file_time(&meta, field) {
+                        let ts = if matches!(field, TimeField::Birth) {
+                            birth_time_for_path(Path::new(&arg), &meta, true)
+                        } else {
+                            file_time(&meta, field)
+                        };
+                        match ts {
                             Some(ts) => ts,
                             None if matches!(field, TimeField::Birth) => {
                                 return Err(format!("Cannot obtain birth time of file '{arg}'"));
@@ -929,6 +934,77 @@ fn file_time(meta: &Metadata, field: TimeField) -> Option<SystemTime> {
             }
         }
     }
+}
+
+/// Ask the Linux kernel for a file's birth time with statx(2). Rust std's
+/// `Metadata::created()` currently returns Unsupported on musl targets, so
+/// this FFI fallback keeps `%B` and `-newerXY` (B) working in static builds.
+#[cfg(target_os = "linux")]
+fn statx_birth_time(path: &Path, follow: bool) -> Option<SystemTime> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C, align(8))]
+    struct RawStatx {
+        raw: [u8; 256],
+    }
+    unsafe extern "C" {
+        fn statx(
+            dirfd: c_int,
+            pathname: *const c_char,
+            flags: c_int,
+            mask: c_uint,
+            buf: *mut RawStatx,
+        ) -> c_int;
+    }
+
+    const AT_FDCWD: c_int = -100;
+    const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+    const STATX_BTIME: c_uint = 0x800;
+
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = RawStatx { raw: [0u8; 256] };
+    let flags = if follow { 0 } else { AT_SYMLINK_NOFOLLOW };
+    let rc = unsafe { statx(AT_FDCWD, cpath.as_ptr(), flags, STATX_BTIME, &mut buf) };
+    if rc != 0 {
+        return None;
+    }
+    let mask = u32::from_ne_bytes(buf.raw[0..4].try_into().ok()?);
+    if mask & STATX_BTIME == 0 {
+        return None;
+    }
+    // struct statx: stx_btime starts at byte offset 80 (tv_sec i64, tv_nsec u32).
+    let sec = i64::from_ne_bytes(buf.raw[80..88].try_into().ok()?);
+    let nsec = u32::from_ne_bytes(buf.raw[88..92].try_into().ok()?);
+    if nsec >= 1_000_000_000 {
+        return None;
+    }
+    if sec >= 0 {
+        UNIX_EPOCH.checked_add(std::time::Duration::new(sec as u64, nsec))
+    } else {
+        let base = UNIX_EPOCH.checked_sub(std::time::Duration::new(sec.unsigned_abs(), 0))?;
+        base.checked_add(std::time::Duration::new(0, nsec))
+    }
+}
+
+fn birth_time_for_path(path: &Path, meta: &Metadata, follow: bool) -> Option<SystemTime> {
+    if let Ok(t) = meta.created() {
+        return Some(t);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        statx_birth_time(path, follow)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, follow);
+        None
+    }
+}
+
+fn birth_time_for_current(cur: &Current, ctx: &Ctx, meta: &Metadata) -> Option<SystemTime> {
+    let follow = ctx.cfg.follow != Follow::Never && cur.lstat.file_type().is_symlink();
+    birth_time_for_path(&cur.path, meta, follow)
 }
 
 fn dev_ino(meta: &Metadata) -> (u64, u64) {
@@ -1776,7 +1852,12 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
         }
         Leaf::Newer { field, reference } => {
             let m = cur.meta(&ctx.cfg);
-            match file_time(&m, *field) {
+            let t = if matches!(field, TimeField::Birth) {
+                birth_time_for_current(cur, ctx, &m)
+            } else {
+                file_time(&m, *field)
+            };
+            match t {
                 Some(t) => t > *reference,
                 None => false,
             }
@@ -3107,7 +3188,11 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                     'C' => TimeField::Change,
                     _ => TimeField::Birth,
                 };
-                let t_opt = file_time(&meta, field);
+                let t_opt = if matches!(field, TimeField::Birth) {
+                    birth_time_for_current(cur, ctx, &meta)
+                } else {
+                    file_time(&meta, field)
+                };
                 let sub = chars[i];
                 if d == 'B' && t_opt.is_none() {
                     // GNU prints nothing for %B when the filesystem does not

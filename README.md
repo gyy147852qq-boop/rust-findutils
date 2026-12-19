@@ -170,6 +170,7 @@ find ./build -name '*.o' -delete
 ```bash
 cargo test              # 29 unit tests + CLI tests: 31 on Windows, 43 on macOS, 46 on Linux
 bash scripts/compare-gnu.sh   # differential test against GNU findutils (156 cases, 163 when GNU reports birth time)
+cargo test --target x86_64-unknown-linux-musl   # static-musl build is also exercised in CI
 ```
 
 The differential script builds a fixture tree, runs the same command lines through GNU `find`/`xargs` and through this crate, and diffs stdout and exit codes.

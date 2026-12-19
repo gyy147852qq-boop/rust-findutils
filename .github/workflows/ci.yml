@@ -31,3 +31,17 @@ jobs:
       - name: Differential test against GNU findutils (Linux)
         if: runner.os == 'Linux'
         run: bash scripts/compare-gnu.sh
+
+  musl-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Clippy (musl)
+        run: cargo clippy --target x86_64-unknown-linux-musl --all-targets -- -D warnings
+      - name: Test (musl)
+        run: cargo test --target x86_64-unknown-linux-musl
