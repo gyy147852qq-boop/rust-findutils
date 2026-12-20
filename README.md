@@ -7,8 +7,8 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
-- Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion; find also keeps raw bytes for starting points, the `-files0-from` file path/entries, `-exec*` command/arguments, `-fprint*` destination file names, and `-newer*`/`-samefile` reference paths; xargs carries both input items and its own command-line arguments (`-a FILE`, `-I`, `-E`, `--process-slot-var`, COMMAND and INITIAL-ARGS) as raw bytes on Unix (default/quote tokenization, `-0`, `-d`, `-I`, `-E`, child argv, `-t` trace and `-s` accounting)
-- 42–43 unit tests + 35–54 end-to-end CLI tests + a differential test script against GNU findutils (226 on GNU 4.8; up to 234 with birth time and `-files0-from` support)
+- Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion; find also keeps raw bytes for starting points, the `-files0-from` file path/entries, `-exec*` command/arguments, `-fprint*` destination file names, `-newer*`/`-samefile` reference paths, and `-name`/`-iname`/`-path`/`-ipath`/`-wholename`/`-iwholename`/`-lname`/`-ilname` patterns and path/target bytes (byte-wise matching with ASCII case folding when non-UTF-8); xargs carries both input items and its own command-line arguments (`-a FILE`, `-I`, `-E`, `--process-slot-var`, COMMAND and INITIAL-ARGS) as raw bytes on Unix (default/quote tokenization, `-0`, `-d`, `-I`, `-E`, child argv, `-t` trace and `-s` accounting)
+- 44–45 unit tests + 35–55 end-to-end CLI tests + a differential test script against GNU findutils (230 on GNU 4.8; up to 238 with birth time and `-files0-from` support)
 
 ## Prebuilt binaries
 
@@ -170,8 +170,8 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 42–43 unit tests + CLI tests: 35 on Windows, 48 on macOS, 54 on Linux
-bash scripts/compare-gnu.sh   # differential test against GNU findutils (226 on GNU 4.8; 232 with birth time, 234 also with -files0-from)
+cargo test              # 44–45 unit tests + CLI tests: 35 on Windows, 48 on macOS, 55 on Linux
+bash scripts/compare-gnu.sh   # differential test against GNU findutils (230 on GNU 4.8; 236 with birth time, 238 also with -files0-from)
 cargo test --target x86_64-unknown-linux-musl   # static-musl build is also exercised in CI
 ```
 
@@ -187,7 +187,7 @@ The differential script builds a fixture tree, runs the same command lines throu
 - `-fstype` resolves the filesystem type on Linux via `/proc/self/mountinfo` (by device major:minor); other platforms, and devices not listed there, report `unknown` in `%F`; `-fstype` never matches an undetermined filesystem (even the literal `unknown`), matching GNU find.
 - `-printf` supports the directives listed above; GNU's other floating-point/scientific conversions and `%Z` are not implemented. Width/precision/flags follow C `printf` semantics for integer, string and `%S` directives.
 - `-ls` prints a GNU-sized `ls -dils` line with owner/group names and local timestamps (via `localtime_r` on Unix and the Win32 timezone API on Windows); block counts on Unix come from `st_blocks` (`%b` = 512-byte blocks, `%k` = 1K blocks), and fall back to size-rounded-up blocks on non-Unix platforms.
-- On Unix, `-print`, `-print0`, `-printf`, `-ls`, `-fprint*`, `-exec*` and `-delete` operate on raw path bytes, so non-UTF-8 file names survive round trips; starting points from argv and the `-files0-from` file path/entries are also kept as raw bytes. `-exec*` command paths and arguments (with raw `{}` substitution), `-fprint*` destination file names, and `-newer*`/`-samefile` reference file paths keep raw argv bytes as well. Pattern matching (`-name`, `-path`, `-regex`, ...), ordering, `-printf`/`-fprintf` format strings, remaining command-line arguments and error-message path text still use a lossy UTF-8 view.
+- On Unix, `-print`, `-print0`, `-printf`, `-ls`, `-fprint*`, `-exec*` and `-delete` operate on raw path bytes, so non-UTF-8 file names survive round trips; starting points from argv and the `-files0-from` file path/entries are also kept as raw bytes. `-exec*` command paths and arguments (with raw `{}` substitution), `-fprint*` destination file names, and `-newer*`/`-samefile` reference file paths keep raw argv bytes as well. Matching for `-name`/`-iname`/`-path`/`-ipath`/`-wholename`/`-iwholename`/`-lname`/`-ilname` operates on raw pattern and path/target bytes (valid UTF-8 pairs keep Unicode character matching; non-UTF-8 data falls back to byte-wise matching with ASCII case folding). `-regex`/`-iregex` patterns and matching, ordering, `-printf`/`-fprintf` format strings, remaining command-line arguments and error-message path text still use a lossy UTF-8 view.
 - `-ok`/`-okdir`/`-p` read confirmation from the terminal (`/dev/tty` / `CONIN$`), falling back to "no" when unavailable.
 - `-O` optimization levels and `-D` debug options are accepted and ignored.
 - xargs `-s` accounting is a byte-count approximation of GNU's `execvp` `ARG_MAX` accounting; `--show-limits` and `-s` clamping use the system `ARG_MAX` minus the environment size and 2048-byte headroom (matching GNU 4.9), but batches may still be split slightly differently than GNU's exact `execvp` accounting.

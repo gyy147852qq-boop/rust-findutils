@@ -1405,6 +1405,94 @@ fn find_preserves_non_utf8_expression_command_and_file_args() {
     assert_eq!(o.stdout, expected);
 }
 
+// -name/-path/-lname and their -i variants must match raw pattern bytes, not
+// a lossy view where distinct invalid bytes collapse to one character.
+#[cfg(target_os = "linux")]
+#[test]
+fn find_preserves_non_utf8_pattern_bytes() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::symlink;
+
+    let t = TempTree::new("nonutf8pat");
+    let raw_dir_path = t.root.join("dir");
+    fs::create_dir(&raw_dir_path).unwrap();
+    let raw_dir = raw_dir_path.as_os_str().as_bytes().to_vec();
+    let name_a = b"x\xff.txt".to_vec();
+    let name_b = b"x\xfe.txt".to_vec();
+    fs::write(raw_dir_path.join(OsString::from_vec(name_a.clone())), b"x").unwrap();
+    fs::write(raw_dir_path.join(OsString::from_vec(name_b)), b"x").unwrap();
+    let mut expected_a = raw_dir.clone();
+    expected_a.extend_from_slice(b"/x\xff.txt");
+    let mut expected_a0 = expected_a.clone();
+    expected_a0.push(0);
+
+    for (opt, pat) in [("-name", name_a.clone()), ("-iname", b"X\xff.TXT".to_vec())] {
+        let o = Command::new(FIND)
+            .arg(&raw_dir_path)
+            .arg(opt)
+            .arg(OsString::from_vec(pat))
+            .arg("-print0")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{opt} stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(o.stdout, expected_a0, "{opt}");
+    }
+
+    let mut path_pat = raw_dir.clone();
+    path_pat.extend_from_slice(b"/x\xff.txt");
+    let o = Command::new(FIND)
+        .arg(&raw_dir_path)
+        .arg("-path")
+        .arg(OsString::from_vec(path_pat))
+        .arg("-print0")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, expected_a0);
+
+    symlink(
+        OsString::from_vec(b"target_\xff".to_vec()),
+        raw_dir_path.join("l1"),
+    )
+    .unwrap();
+    symlink(
+        OsString::from_vec(b"target_\xfe".to_vec()),
+        raw_dir_path.join("l2"),
+    )
+    .unwrap();
+    let mut expected_l1 = raw_dir.clone();
+    expected_l1.extend_from_slice(b"/l1");
+    let mut expected_l1_0 = expected_l1;
+    expected_l1_0.push(0);
+    for (opt, pat) in [
+        ("-lname", b"target_\xff".to_vec()),
+        ("-ilname", b"TARGET_\xff".to_vec()),
+    ] {
+        let o = Command::new(FIND)
+            .arg(&raw_dir_path)
+            .arg(opt)
+            .arg(OsString::from_vec(pat))
+            .arg("-print0")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{opt} stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(o.stdout, expected_l1_0, "{opt}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn find_ls_and_printf_disk_blocks_match_stat() {

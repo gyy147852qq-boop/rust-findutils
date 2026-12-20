@@ -142,6 +142,15 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
     FAIL=$((FAIL+1))
     echo "FAIL: non-UTF-8 -fprint destination (gnu exit=$FG, rust exit=$FR)"
   fi
+  RAWPAT="pat_$(printf '\377')"
+  printf 'x' > "$RAWDIR/$RAWPAT"
+  printf 'x' > "$RAWDIR/pat_$(printf '\376')"
+  compare "non-UTF-8 -name pattern"        "$RAWDIR" -name "$RAWPAT" -printf '%f\n'
+  compare "non-UTF-8 -path pattern"        "$RAWDIR" -path "$RAWDIR/$RAWPAT" -printf '%f\n'
+  ln -s "target_$(printf '\377')" "$RAWDIR/link_a"
+  ln -s "target_$(printf '\376')" "$RAWDIR/link_b"
+  compare "non-UTF-8 -lname pattern"       "$RAWDIR" -lname "target_$(printf '\377')" -printf '%f\n'
+  compare "non-UTF-8 -ilname pattern"      "$RAWDIR" -ilname "TARGET_$(printf '\377')" -printf '%f\n'
 fi
 compare "default walk"                    "$T"
 compare "name glob"                       "$T" -name '*.txt'

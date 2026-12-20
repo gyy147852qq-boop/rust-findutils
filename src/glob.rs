@@ -29,6 +29,159 @@ pub fn wildcard_match(pattern: &str, text: &str, case: Case) -> bool {
     match_here(&p, 0, &t, 0, case)
 }
 
+/// Match raw pattern/text bytes. Valid UTF-8 pairs keep the char-aware
+/// matcher above; otherwise match byte-wise with ASCII case folding.
+pub fn wildcard_match_raw(pattern: &[u8], text: &[u8], case: Case) -> bool {
+    match (std::str::from_utf8(pattern), std::str::from_utf8(text)) {
+        (Ok(p), Ok(t)) => wildcard_match(p, t, case),
+        _ => wildcard_match_bytes(pattern, text, case),
+    }
+}
+
+/// Byte-wise shell wildcard matching for non-UTF-8 paths/patterns.
+pub fn wildcard_match_bytes(pattern: &[u8], text: &[u8], case: Case) -> bool {
+    match_here_bytes(pattern, 0, text, 0, case)
+}
+
+fn lower_byte(b: u8, case: Case) -> u8 {
+    match case {
+        Case::Sensitive => b,
+        Case::Insensitive if b.is_ascii_uppercase() => b + 32,
+        Case::Insensitive => b,
+    }
+}
+
+fn eq_byte(a: u8, b: u8, case: Case) -> bool {
+    lower_byte(a, case) == lower_byte(b, case)
+}
+
+fn match_here_bytes(p: &[u8], pi: usize, t: &[u8], ti: usize, case: Case) -> bool {
+    if pi == p.len() {
+        return ti == t.len();
+    }
+    match p[pi] {
+        b'*' => {
+            let mut next = pi + 1;
+            while next < p.len() && p[next] == b'*' {
+                next += 1;
+            }
+            for k in ti..=t.len() {
+                if match_here_bytes(p, next, t, k, case) {
+                    return true;
+                }
+            }
+            false
+        }
+        b'?' => ti < t.len() && match_here_bytes(p, pi + 1, t, ti + 1, case),
+        b'\\' => {
+            if pi + 1 < p.len() {
+                ti < t.len()
+                    && eq_byte(p[pi + 1], t[ti], case)
+                    && match_here_bytes(p, pi + 2, t, ti + 1, case)
+            } else {
+                ti < t.len() && t[ti] == b'\\' && match_here_bytes(p, pi + 1, t, ti + 1, case)
+            }
+        }
+        b'[' => {
+            if ti >= t.len() {
+                return false;
+            }
+            if let Some((matched, end)) = match_class_bytes(p, pi, t[ti], case) {
+                matched && match_here_bytes(p, end, t, ti + 1, case)
+            } else {
+                t[ti] == b'[' && match_here_bytes(p, pi + 1, t, ti + 1, case)
+            }
+        }
+        c => {
+            ti < t.len() && eq_byte(c, t[ti], case) && match_here_bytes(p, pi + 1, t, ti + 1, case)
+        }
+    }
+}
+
+fn match_class_bytes(p: &[u8], pi: usize, ch: u8, case: Case) -> Option<(bool, usize)> {
+    let mut i = pi + 1;
+    let mut negate = false;
+    if i < p.len() && (p[i] == b'!' || p[i] == b'^') {
+        negate = true;
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < p.len() {
+        if p[i] == b']' && !first {
+            return Some((matched != negate, i + 1));
+        }
+        first = false;
+        if p[i] == b'[' && i + 1 < p.len() && p[i + 1] == b':' {
+            if let Some(end) = find_char_class_end_bytes(p, i + 2) {
+                if byte_in_posix_class(&p[i + 2..end], ch) {
+                    matched = true;
+                }
+                i = end + 2;
+                continue;
+            }
+        }
+        let lo = if p[i] == b'\\' && i + 1 < p.len() {
+            i += 1;
+            p[i]
+        } else {
+            p[i]
+        };
+        if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
+            let hi = if p[i + 2] == b'\\' && i + 3 < p.len() {
+                i += 1;
+                p[i + 2]
+            } else {
+                p[i + 2]
+            };
+            let (c, l, h) = (
+                lower_byte(ch, case),
+                lower_byte(lo, case),
+                lower_byte(hi, case),
+            );
+            if l <= c && c <= h {
+                matched = true;
+            }
+            i += 3;
+            continue;
+        }
+        if eq_byte(lo, ch, case) {
+            matched = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_char_class_end_bytes(p: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 1 < p.len() {
+        if p[i] == b':' && p[i + 1] == b']' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn byte_in_posix_class(name: &[u8], ch: u8) -> bool {
+    match name {
+        b"alpha" => ch.is_ascii_alphabetic(),
+        b"alnum" => ch.is_ascii_alphanumeric(),
+        b"digit" => ch.is_ascii_digit(),
+        b"lower" => ch.is_ascii_lowercase(),
+        b"upper" => ch.is_ascii_uppercase(),
+        b"space" => ch.is_ascii_whitespace(),
+        b"blank" => ch == b' ' || ch == b'\t',
+        b"punct" => ch.is_ascii_punctuation(),
+        b"xdigit" => ch.is_ascii_hexdigit(),
+        b"print" => (0x20..=0x7e).contains(&ch),
+        b"graph" => (0x21..=0x7e).contains(&ch),
+        b"cntrl" => ch < 0x20 || ch == 0x7f,
+        _ => false,
+    }
+}
+
 fn match_here(p: &[char], pi: usize, t: &[char], ti: usize, case: Case) -> bool {
     if pi == p.len() {
         return ti == t.len();
@@ -204,5 +357,41 @@ mod tests {
         assert!(wildcard_match("a\\*b", "a*b", Case::Sensitive));
         assert!(!wildcard_match("a\\*b", "axb", Case::Sensitive));
         assert!(wildcard_match("[abc", "[abc", Case::Sensitive));
+    }
+
+    #[test]
+    fn byte_matching_distinguishes_invalid_bytes() {
+        assert!(wildcard_match_bytes(
+            b"a\xff.txt",
+            b"a\xff.txt",
+            Case::Sensitive
+        ));
+        assert!(!wildcard_match_bytes(
+            b"a\xff.txt",
+            b"a\xfe.txt",
+            Case::Sensitive
+        ));
+        assert!(wildcard_match_bytes(
+            b"a?.txt",
+            b"a\xff.txt",
+            Case::Sensitive
+        ));
+        assert!(wildcard_match_bytes(
+            b"A\xff.TXT",
+            b"a\xff.txt",
+            Case::Insensitive
+        ));
+        assert!(wildcard_match_bytes(b"[\xff]", b"\xff", Case::Sensitive));
+    }
+
+    #[test]
+    fn raw_matching_keeps_utf8_char_semantics() {
+        assert!(wildcard_match_raw(
+            "é?".as_bytes(),
+            "éx".as_bytes(),
+            Case::Sensitive
+        ));
+        assert!(wildcard_match_raw(b"x\xff", b"x\xff", Case::Sensitive));
+        assert!(!wildcard_match_raw(b"x\xff", b"x\xfe", Case::Sensitive));
     }
 }

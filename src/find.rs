@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::glob::{wildcard_match, Case};
+use crate::glob::{wildcard_match_raw, Case};
 use crate::regexlite::{Regex, RegexSyntax};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,15 +121,15 @@ pub struct ExecAction {
 #[derive(Debug)]
 pub enum Leaf {
     Name {
-        pat: String,
+        pat: Vec<u8>,
         case: Case,
     },
     Path {
-        pat: String,
+        pat: Vec<u8>,
         case: Case,
     },
     LName {
-        pat: String,
+        pat: Vec<u8>,
         case: Case,
     },
     Regex(Regex),
@@ -407,7 +407,7 @@ impl ParserState {
 
         let leaf = match tok.as_str() {
             "-name" | "-iname" => {
-                let pat = self.take_arg(&tok)?;
+                let pat = self.take_arg_raw(&tok)?;
                 let case = if tok == "-iname" {
                     Case::Insensitive
                 } else {
@@ -416,7 +416,7 @@ impl ParserState {
                 Leaf::Name { pat, case }
             }
             "-path" | "-wholename" | "-ipath" | "-iwholename" => {
-                let pat = self.take_arg(&tok)?;
+                let pat = self.take_arg_raw(&tok)?;
                 let case = if tok.starts_with("-i") {
                     Case::Insensitive
                 } else {
@@ -425,7 +425,7 @@ impl ParserState {
                 Leaf::Path { pat, case }
             }
             "-lname" | "-ilname" => {
-                let pat = self.take_arg(&tok)?;
+                let pat = self.take_arg_raw(&tok)?;
                 let case = if tok == "-ilname" {
                     Case::Insensitive
                 } else {
@@ -1804,15 +1804,15 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
             let name = cur
                 .path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| cur.display.clone());
-            wildcard_match(pat, &name, *case)
+                .map(os_bytes)
+                .unwrap_or_else(|| cur.raw.clone());
+            wildcard_match_raw(pat, &name, *case)
         }
-        Leaf::Path { pat, case } => wildcard_match(pat, &cur.display, *case),
+        Leaf::Path { pat, case } => wildcard_match_raw(pat, &cur.raw, *case),
         Leaf::LName { pat, case } => {
             if cur.lstat.file_type().is_symlink() {
                 match fs::read_link(&cur.path) {
-                    Ok(t) => wildcard_match(pat, &t.to_string_lossy(), *case),
+                    Ok(t) => wildcard_match_raw(pat, &os_bytes(t.as_os_str()), *case),
                     Err(_) => false,
                 }
             } else {
