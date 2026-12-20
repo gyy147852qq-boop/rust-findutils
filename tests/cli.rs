@@ -910,7 +910,6 @@ fn xargs_preserves_non_utf8_input_bytes() {
 fn xargs_preserves_non_utf8_cli_argv() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
-    use std::os::unix::fs::symlink;
 
     let raw = |b: &[u8]| OsString::from_vec(b.to_vec());
     let t = TempTree::new("xargs-cli-raw");
@@ -932,9 +931,12 @@ fn xargs_preserves_non_utf8_cli_argv() {
     );
     assert_eq!(o.stdout, b"<init\xff><arg\xfe>");
 
-    // Raw COMMAND path (symlink to /bin/echo with an invalid byte).
+    // Raw COMMAND path: a tiny shell script avoids multi-call binaries
+    // (e.g. busybox on CI images) that choose their applet from argv[0].
+    use std::os::unix::fs::PermissionsExt;
     let raw_cmd = t.root.join(raw(b"cmd_\xff"));
-    symlink("/bin/echo", &raw_cmd).unwrap();
+    fs::write(&raw_cmd, b"#!/bin/sh\nprintf '%s' \"$1\"\n").unwrap();
+    fs::set_permissions(&raw_cmd, fs::Permissions::from_mode(0o755)).unwrap();
     let mut child = Command::new(XARGS)
         .arg(&raw_cmd)
         .stdin(Stdio::piped())
@@ -949,7 +951,7 @@ fn xargs_preserves_non_utf8_cli_argv() {
         "stderr={}",
         String::from_utf8_lossy(&o.stderr)
     );
-    assert_eq!(o.stdout, b"z\xfe\n");
+    assert_eq!(o.stdout, b"z\xfe");
 
     // Raw -I replacement pattern and raw -E logical EOF sentinel.
     let mut child = Command::new(XARGS)
