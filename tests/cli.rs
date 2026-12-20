@@ -1171,6 +1171,96 @@ fn find_preserves_non_utf8_file_names() {
     assert_eq!(o.stdout, expected);
 }
 
+// GNU find on Unix treats starting points and -files0-from entries as raw
+// path bytes: non-UTF-8 argv/file bytes must survive to traversal and output.
+#[cfg(target_os = "linux")]
+#[test]
+fn find_preserves_non_utf8_starting_points_and_files0_from() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let t = TempTree::new("nonutf8roots");
+    let raw_dir_name = b"dir_\xfe".to_vec();
+    let raw_dir = t.root.join(OsString::from_vec(raw_dir_name.clone()));
+    fs::create_dir(&raw_dir).unwrap();
+    fs::write(raw_dir.join("ok.txt"), b"x").unwrap();
+
+    let mut raw_root = t.root.as_os_str().as_bytes().to_vec();
+    raw_root.push(b'/');
+    raw_root.extend_from_slice(&raw_dir_name);
+    let mut child = raw_root.clone();
+    child.extend_from_slice(b"/ok.txt");
+    let mut expected0 = child.clone();
+    expected0.push(0);
+
+    // Starting point passed as raw argv bytes (with and without -L).
+    let o = Command::new(FIND)
+        .arg(OsStr::from_bytes(&raw_root))
+        .args(["-name", "ok.txt", "-print0"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, expected0);
+
+    let mut expected_h = child.clone();
+    expected_h.push(b'|');
+    expected_h.extend_from_slice(&raw_root);
+    let o = Command::new(FIND)
+        .arg("-L")
+        .arg(OsStr::from_bytes(&raw_root))
+        .args(["-name", "ok.txt", "-printf", "%p|%H"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, expected_h);
+
+    // -files0-from: both the list file path and its NUL-delimited entries keep
+    // raw bytes.
+    let raw_list = t.root.join(OsString::from_vec(b"list_\xfd".to_vec()));
+    let mut list_data = raw_root.clone();
+    list_data.push(0);
+    fs::write(&raw_list, &list_data).unwrap();
+    let o = Command::new(FIND)
+        .arg("-files0-from")
+        .arg(&raw_list)
+        .args(["-name", "ok.txt", "-print0"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, expected0);
+
+    // Same raw entries arriving on stdin via `-files0-from -`.
+    let mut c = Command::new(FIND)
+        .arg("-files0-from")
+        .arg("-")
+        .args(["-name", "ok.txt", "-print0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(&list_data).unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, expected0);
+}
+
 #[cfg(unix)]
 #[test]
 fn find_ls_and_printf_disk_blocks_match_stat() {

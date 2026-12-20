@@ -1213,9 +1213,11 @@ fn raw_parent(raw: &[u8]) -> &[u8] {
 }
 
 /// Strip the first matching starting-point prefix from a raw path (`%P`).
-fn strip_root_raw<'a>(raw: &'a [u8], roots: &[String]) -> &'a [u8] {
-    for r in roots {
-        let rb = r.as_bytes();
+fn strip_root_raw<'a>(raw: &'a [u8], roots: &[Vec<u8>]) -> &'a [u8] {
+    for rb in roots {
+        if rb.is_empty() {
+            continue;
+        }
         if raw.starts_with(rb) {
             if raw.len() == rb.len() {
                 return b".";
@@ -1284,7 +1286,7 @@ pub struct Ctx {
     out: RefCell<BufWriter<io::Stdout>>,
     files: RefCell<HashMap<String, File>>,
     now: SystemTime,
-    roots: Vec<String>,
+    roots: Vec<Vec<u8>>,
 }
 
 impl Ctx {
@@ -1368,76 +1370,74 @@ Actions:
 Exit status: 0 success; 1 an error occurred.";
 
 pub fn run(args: Vec<String>) -> i32 {
+    let os: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    run_os(os)
+}
+
+/// Entry point for the `find` binary. On Unix, starting points and the
+/// `-files0-from` file path / entries keep raw argv bytes; expression tokens
+/// are still parsed from a lossy UTF-8 view.
+pub fn run_os(args: Vec<OsString>) -> i32 {
+    let raw_args: Vec<Vec<u8>> = args.iter().map(|a| os_bytes(a.as_os_str())).collect();
     let posixly_correct = std::env::var_os("POSIXLY_CORRECT").is_some();
     let mut cfg = FindConfig {
         posixly_correct,
         ..FindConfig::default()
     };
-    let mut roots: Vec<String> = Vec::new();
+    let mut roots: Vec<Vec<u8>> = Vec::new();
+    let mut files0_from_raw: Option<Vec<u8>> = None;
     let mut i = 0;
-    // Leading options (-H/-L/-P/-O/-D).
-    while i < args.len() {
-        let a = &args[i];
-        match a.as_str() {
-            "--version" => {
-                println!("find (rust-findutils) {}", env!("CARGO_PKG_VERSION"));
-                return 0;
+    // Leading options (-H/-L/-P/-O/-D/-files0-from).
+    while i < raw_args.len() {
+        let a = raw_args[i].as_slice();
+        if a == b"--version" {
+            println!("find (rust-findutils) {}", env!("CARGO_PKG_VERSION"));
+            return 0;
+        } else if a == b"--help" {
+            println!("{USAGE}");
+            return 0;
+        } else if a == b"-H" {
+            cfg.follow = Follow::Args;
+            i += 1;
+        } else if a == b"-L" {
+            cfg.follow = Follow::Always;
+            i += 1;
+        } else if a == b"-P" {
+            cfg.follow = Follow::Never;
+            i += 1;
+        } else if a == b"-D" {
+            i += 2;
+        } else if a == b"-files0-from" {
+            if i + 1 >= raw_args.len() {
+                let _ = writeln!(io::stderr(), "find: missing argument to `-files0-from'");
+                return 1;
             }
-            "--help" => {
-                println!("{USAGE}");
-                return 0;
-            }
-            "-H" => {
-                cfg.follow = Follow::Args;
-                i += 1;
-            }
-            "-L" => {
-                cfg.follow = Follow::Always;
-                i += 1;
-            }
-            "-P" => {
-                cfg.follow = Follow::Never;
-                i += 1;
-            }
-            "-D" => {
-                i += 2;
-            }
-            "-files0-from" => {
-                if i + 1 >= args.len() {
-                    let _ = writeln!(io::stderr(), "find: missing argument to `-files0-from'");
-                    return 1;
-                }
-                cfg.files0_from = Some(args[i + 1].clone());
-                i += 2;
-            }
-            s if s.starts_with("-O") => {
-                i += 1;
-            }
-            _ => break,
+            let next = &raw_args[i + 1];
+            cfg.files0_from = Some(String::from_utf8_lossy(next).into_owned());
+            files0_from_raw = Some(next.clone());
+            i += 2;
+        } else if a.starts_with(b"-O") {
+            i += 1;
+        } else {
+            break;
         }
     }
     // Paths: everything until first expression token.
-    while i < args.len() {
-        let a = &args[i];
-        if a == "-" || a.is_empty() {
+    while i < raw_args.len() {
+        let a = raw_args[i].as_slice();
+        if a == b"-" || a.is_empty() {
             break;
         }
-        if a.starts_with('-') || a == "(" || a == "!" || a == ")" || a == "," {
+        if a.starts_with(b"-") || a == b"(" || a == b"!" || a == b")" || a == b"," {
             break;
         }
-        roots.push(a.clone());
+        roots.push(a.to_vec());
         i += 1;
     }
-    let expr_tokens: Vec<String> = args[i..].to_vec();
-    if expr_tokens.is_empty() {
-        if roots.is_empty() {
-            // `find` with no args: list "." recursively like GNU.
-        }
-        if cfg.files0_from.is_none() {
-            // default expression -print
-        }
-    }
-
+    let expr_tokens: Vec<String> = raw_args[i..]
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect();
     let mut p = ParserState {
         tokens: expr_tokens,
         pos: 0,
@@ -1476,11 +1476,11 @@ pub fn run(args: Vec<String>) -> i32 {
         cfg.depth_first = true;
     }
     if roots.is_empty() && cfg.files0_from.is_none() {
-        roots.push(".".to_string());
+        roots.push(b".".to_vec());
     }
 
-    if let Some(source) = &cfg.files0_from {
-        let data = if source == "-" {
+    if let Some(source) = &files0_from_raw {
+        let data = if source.as_slice() == b"-" {
             let mut buf = Vec::new();
             if let Err(e) = io::stdin().read_to_end(&mut buf) {
                 let _ = writeln!(io::stderr(), "find: -: {e}");
@@ -1488,17 +1488,18 @@ pub fn run(args: Vec<String>) -> i32 {
             }
             buf
         } else {
-            match fs::read(source) {
+            match fs::read(os_from_raw(source)) {
                 Ok(b) => b,
                 Err(e) => {
-                    let _ = writeln!(io::stderr(), "find: '{source}': {e}");
+                    let p = String::from_utf8_lossy(source);
+                    let _ = writeln!(io::stderr(), "find: '{p}': {e}");
                     return 1;
                 }
             }
         };
         for chunk in data.split(|&b| b == 0) {
             if !chunk.is_empty() {
-                roots.push(String::from_utf8_lossy(chunk).into_owned());
+                roots.push(chunk.to_vec());
             }
         }
     }
@@ -1550,12 +1551,13 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 }
 
-fn walk_root(ctx: &Ctx, expr: &Expr, root: &str, follow_arg: bool) {
-    let path = PathBuf::from(root);
+fn walk_root(ctx: &Ctx, expr: &Expr, root: &[u8], follow_arg: bool) {
+    let root_display = String::from_utf8_lossy(root).into_owned();
+    let path = PathBuf::from(os_from_raw(root));
     let lstat = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) => {
-            ctx.report(root, &e);
+            ctx.report(&root_display, &e);
             return;
         }
     };
@@ -1581,7 +1583,7 @@ fn walk_root(ctx: &Ctx, expr: &Expr, root: &str, follow_arg: bool) {
     let m = match stat_for_descend() {
         Ok(m) => m,
         Err(e) => {
-            ctx.report(root, &e);
+            ctx.report(&root_display, &e);
             return;
         }
     };
@@ -1590,9 +1592,9 @@ fn walk_root(ctx: &Ctx, expr: &Expr, root: &str, follow_arg: bool) {
         ctx,
         expr,
         path,
-        root.to_string(),
-        root.as_bytes().to_vec(),
-        root.as_bytes().to_vec(),
+        root_display,
+        root.to_vec(),
+        root.to_vec(),
         0,
         lstat,
         Some(m),

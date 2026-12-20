@@ -7,8 +7,8 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
-- Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion; xargs also carries both input items and its own command-line arguments (`-a FILE`, `-I`, `-E`, `--process-slot-var`, COMMAND and INITIAL-ARGS) as raw bytes on Unix (default/quote tokenization, `-0`, `-d`, `-I`, `-E`, child argv, `-t` trace and `-s` accounting)
-- 42–43 unit tests + 35–52 end-to-end CLI tests + a differential test script against GNU findutils (220–227 cases)
+- Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion; find also keeps raw bytes for starting points and the `-files0-from` file path/entries; xargs carries both input items and its own command-line arguments (`-a FILE`, `-I`, `-E`, `--process-slot-var`, COMMAND and INITIAL-ARGS) as raw bytes on Unix (default/quote tokenization, `-0`, `-d`, `-I`, `-E`, child argv, `-t` trace and `-s` accounting)
+- 42–43 unit tests + 35–53 end-to-end CLI tests + a differential test script against GNU findutils (221 on GNU 4.8; up to 229 with birth time and `-files0-from` support)
 
 ## Prebuilt binaries
 
@@ -170,8 +170,8 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 42–43 unit tests + CLI tests: 35 on Windows, 48 on macOS, 52 on Linux
-bash scripts/compare-gnu.sh   # differential test against GNU findutils (220 cases, 227 when GNU reports birth time)
+cargo test              # 42–43 unit tests + CLI tests: 35 on Windows, 48 on macOS, 53 on Linux
+bash scripts/compare-gnu.sh   # differential test against GNU findutils (221 on GNU 4.8; 227 with birth time, 229 also with -files0-from)
 cargo test --target x86_64-unknown-linux-musl   # static-musl build is also exercised in CI
 ```
 
@@ -187,7 +187,7 @@ The differential script builds a fixture tree, runs the same command lines throu
 - `-fstype` resolves the filesystem type on Linux via `/proc/self/mountinfo` (by device major:minor); other platforms, and devices not listed there, report `unknown` in `%F`; `-fstype` never matches an undetermined filesystem (even the literal `unknown`), matching GNU find.
 - `-printf` supports the directives listed above; GNU's other floating-point/scientific conversions and `%Z` are not implemented. Width/precision/flags follow C `printf` semantics for integer, string and `%S` directives.
 - `-ls` prints a GNU-sized `ls -dils` line with owner/group names and local timestamps (via `localtime_r` on Unix and the Win32 timezone API on Windows); block counts on Unix come from `st_blocks` (`%b` = 512-byte blocks, `%k` = 1K blocks), and fall back to size-rounded-up blocks on non-Unix platforms.
-- On Unix, `-print`, `-print0`, `-printf`, `-ls`, `-fprint*`, `-exec*` and `-delete` operate on raw path bytes, so non-UTF-8 file names survive round trips; pattern matching (`-name`, `-path`, `-regex`, ...) and ordering still use a lossy UTF-8 view, and non-UTF-8 *command-line arguments* (starting points, patterns) are converted lossily at startup.
+- On Unix, `-print`, `-print0`, `-printf`, `-ls`, `-fprint*`, `-exec*` and `-delete` operate on raw path bytes, so non-UTF-8 file names survive round trips; starting points from argv and the `-files0-from` file path/entries are also kept as raw bytes. Pattern matching (`-name`, `-path`, `-regex`, ...), ordering, other command-line arguments (patterns, `-exec` arguments, `-fprint*` file names) and error-message path text still use a lossy UTF-8 view.
 - `-ok`/`-okdir`/`-p` read confirmation from the terminal (`/dev/tty` / `CONIN$`), falling back to "no" when unavailable.
 - `-O` optimization levels and `-D` debug options are accepted and ignored.
 - xargs `-s` accounting is a byte-count approximation of GNU's `execvp` `ARG_MAX` accounting; `--show-limits` and `-s` clamping use the system `ARG_MAX` minus the environment size and 2048-byte headroom (matching GNU 4.9), but batches may still be split slightly differently than GNU's exact `execvp` accounting.

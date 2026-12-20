@@ -111,6 +111,16 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
   compare "non-UTF-8 print0"              "$T" -name 'bad_*.txt' -print0
   compare "non-UTF-8 printf %f"            "$T" -name 'bad_*.txt' -printf '%f|%s\n'
   compare "non-UTF-8 exec"                 "$T" -name 'bad_*.txt' -exec printf '<%s>' {} ';'
+  RAWDIR="$TMP/raw_dir_$(printf '\377')"
+  mkdir -p "$RAWDIR"
+  printf 'x' > "$RAWDIR/ok.txt"
+  compare "non-UTF-8 starting point"       "$RAWDIR" -name 'ok.txt' -printf '%p|%P|%H\n'
+  RAWLIST="$TMP/raw_list_$(printf '\376')"
+  printf '%s\0' "$RAWDIR" > "$RAWLIST"
+  # -files0-from was added in GNU findutils 4.9.0.
+  if "$GNU_FIND" -files0-from /dev/null -maxdepth 0 >/dev/null 2>&1; then
+    compare "non-UTF-8 -files0-from"       -files0-from "$RAWLIST" -name 'ok.txt' -printf '%p|%P|%H\n'
+  fi
 fi
 compare "default walk"                    "$T"
 compare "name glob"                       "$T" -name '*.txt'
