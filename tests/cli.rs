@@ -1171,6 +1171,54 @@ fn find_preserves_non_utf8_file_names() {
     assert_eq!(o.stdout, expected);
 }
 
+// GNU find keeps -printf/-fprintf format strings as raw argv bytes and emits
+// octal escapes as single raw bytes (modulo 256), including NUL and >= 0x80.
+#[cfg(target_os = "linux")]
+#[test]
+fn find_printf_format_bytes_and_octal_escapes_are_raw() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let t = TempTree::new("printf-rawfmt");
+    fs::write(t.root.join("ok.txt"), b"x").unwrap();
+
+    let fmt = b"A\xffB\xfe|\\377|\\400|\\777|\\1234|\\0\\a|\\z|pre_%f_post|\\n\\";
+    let expected: Vec<u8> =
+        b"A\xffB\xfe|\xff|\x00|\xff|S4|\x00\x07|\\z|pre_ok.txt_post|\n\\".to_vec();
+
+    let o = Command::new(FIND)
+        .arg(&t.root)
+        .arg("-name")
+        .arg("ok.txt")
+        .arg("-printf")
+        .arg(OsString::from_vec(fmt.to_vec()))
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, expected);
+
+    let out_path = t.root.join(OsString::from_vec(b"fmtout_\xfd".to_vec()));
+    let o = Command::new(FIND)
+        .arg(&t.root)
+        .arg("-name")
+        .arg("ok.txt")
+        .arg("-fprintf")
+        .arg(&out_path)
+        .arg(OsString::from_vec(fmt.to_vec()))
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(fs::read(&out_path).unwrap(), expected);
+}
+
 // GNU find on Unix treats starting points and -files0-from entries as raw
 // path bytes: non-UTF-8 argv/file bytes must survive to traversal and output.
 #[cfg(target_os = "linux")]

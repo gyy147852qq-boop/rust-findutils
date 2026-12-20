@@ -151,6 +151,19 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
   ln -s "target_$(printf '\376')" "$RAWDIR/link_b"
   compare "non-UTF-8 -lname pattern"       "$RAWDIR" -lname "target_$(printf '\377')" -printf '%f\n'
   compare "non-UTF-8 -ilname pattern"      "$RAWDIR" -ilname "TARGET_$(printf '\377')" -printf '%f\n'
+  RAWFMT="$(printf 'A\377B\376|\\377|\\400|\\777|\\1234|\\z|%%f|\\371\nX')"
+  compare "non-UTF-8 -printf format and octal" "$RAWDIR" -name 'ok.txt' -printf "$RAWFMT"
+  RAWPRINTF_G="$TMP/fprintf_g_$(printf '\370')"
+  RAWPRINTF_R="$TMP/fprintf_r_$(printf '\370')"
+  "$GNU_FIND" "$RAWDIR" -name 'ok.txt' -fprintf "$RAWPRINTF_G" "$RAWFMT" >/dev/null 2>&1; FG=$?
+  "$RF_FIND" "$RAWDIR" -name 'ok.txt' -fprintf "$RAWPRINTF_R" "$RAWFMT" >/dev/null 2>&1; FR=$?
+  if [ "$FG" = "$FR" ] && cmp -s "$RAWPRINTF_G" "$RAWPRINTF_R"; then
+    PASS=$((PASS+1))
+    echo "PASS: non-UTF-8 -fprintf format and octal"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: non-UTF-8 -fprintf format and octal (gnu exit=$FG, rust exit=$FR)"
+  fi
 fi
 compare "default walk"                    "$T"
 compare "name glob"                       "$T" -name '*.txt'

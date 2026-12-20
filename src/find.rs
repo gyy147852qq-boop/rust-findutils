@@ -181,14 +181,14 @@ pub enum Leaf {
     Print {
         nul: bool,
     },
-    Printf(String),
+    Printf(Vec<u8>),
     Fprint {
         file: Vec<u8>,
         nul: bool,
     },
     Fprintf {
         file: Vec<u8>,
-        format: String,
+        format: Vec<u8>,
     },
     Ls,
     Delete,
@@ -659,7 +659,7 @@ impl ParserState {
             "-print0" => Leaf::Print { nul: true },
             "-ls" => Leaf::Ls,
             "-delete" => Leaf::Delete,
-            "-printf" => Leaf::Printf(self.take_arg(&tok)?),
+            "-printf" => Leaf::Printf(self.take_arg_raw(&tok)?),
             "-fprint" => Leaf::Fprint {
                 file: self.take_arg_raw(&tok)?,
                 nul: false,
@@ -670,7 +670,7 @@ impl ParserState {
             },
             "-fprintf" => {
                 let file = self.take_arg_raw(&tok)?;
-                let format = self.take_arg(&tok)?;
+                let format = self.take_arg_raw(&tok)?;
                 Leaf::Fprintf { file, format }
             }
             "-prune" => Leaf::Prune,
@@ -3494,81 +3494,77 @@ fn push_preformatted_num(out: &mut Vec<u8>, digits: &str, spec: &FmtSpec) {
     }
 }
 
-fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
+fn format_entry(fmt: &[u8], ctx: &Ctx, cur: &Current) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
-    let chars: Vec<char> = fmt.chars().collect();
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' {
+    while i < fmt.len() {
+        let c = fmt[i];
+        if c == b'\\' {
             i += 1;
-            if i >= chars.len() {
+            if i >= fmt.len() {
+                out.push(b'\\');
                 break;
             }
-            match chars[i] {
-                'n' => out.push(b'\n'),
-                't' => out.push(b'\t'),
-                'r' => out.push(b'\r'),
-                '0' => out.push(0),
-                'a' => out.push(0x07),
-                'b' => out.push(0x08),
-                'f' => out.push(0x0c),
-                'v' => out.push(0x0b),
-                '\\' => out.push(b'\\'),
-                'c' => break,
-                d if ('0'..='7').contains(&d) => {
-                    let mut val = d.to_digit(8).unwrap();
+            match fmt[i] {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'v' => out.push(0x0b),
+                b'\\' => out.push(b'\\'),
+                b'c' => break,
+                d @ b'0'..=b'7' => {
+                    let mut val = (d - b'0') as u32;
                     let mut count = 1;
-                    while count < 3 && i + 1 < chars.len() && ('0'..='7').contains(&chars[i + 1]) {
+                    while count < 3 && i + 1 < fmt.len() && (b'0'..=b'7').contains(&fmt[i + 1]) {
                         i += 1;
-                        val = val * 8 + chars[i].to_digit(8).unwrap();
+                        val = val * 8 + (fmt[i] - b'0') as u32;
                         count += 1;
                     }
-                    if let Some(ch) = char::from_u32(val) {
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    }
+                    // GNU find emits octal escapes as a single raw byte,
+                    // truncating values above 0377 (e.g. \400 -> 0x00).
+                    out.push(val as u8);
                 }
                 other => {
                     out.push(b'\\');
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                    out.push(other);
                 }
             }
             i += 1;
             continue;
         }
-        if c != '%' {
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        if c != b'%' {
+            out.push(c);
             i += 1;
             continue;
         }
         i += 1;
-        if i >= chars.len() {
+        if i >= fmt.len() {
             break;
         }
         // Parse flags, field width and precision: %[flags][width][.precision]d
         let mut spec = FmtSpec::default();
         loop {
-            match chars.get(i) {
-                Some('-') => {
+            match fmt.get(i) {
+                Some(b'-') => {
                     spec.left = true;
                     i += 1;
                 }
-                Some('+') => {
+                Some(b'+') => {
                     spec.plus = true;
                     i += 1;
                 }
-                Some(' ') => {
+                Some(b' ') => {
                     spec.space = true;
                     i += 1;
                 }
-                Some('#') => {
+                Some(b'#') => {
                     spec.alt = true;
                     i += 1;
                 }
-                Some('0') => {
+                Some(b'0') => {
                     spec.zero = true;
                     i += 1;
                 }
@@ -3576,9 +3572,9 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
             }
         }
         let mut width_digits = String::new();
-        while let Some(d) = chars.get(i) {
+        while let Some(&d) = fmt.get(i) {
             if d.is_ascii_digit() {
-                width_digits.push(*d);
+                width_digits.push(d as char);
                 i += 1;
             } else {
                 break;
@@ -3587,12 +3583,12 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
         if !width_digits.is_empty() {
             spec.width = width_digits.parse().ok();
         }
-        if chars.get(i) == Some(&'.') {
+        if fmt.get(i) == Some(&b'.') {
             i += 1;
             let mut prec_digits = String::new();
-            while let Some(d) = chars.get(i) {
+            while let Some(&d) = fmt.get(i) {
                 if d.is_ascii_digit() {
-                    prec_digits.push(*d);
+                    prec_digits.push(d as char);
                     i += 1;
                 } else {
                     break;
@@ -3600,10 +3596,10 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
             }
             spec.prec = Some(prec_digits.parse().unwrap_or(0));
         }
-        if i >= chars.len() {
+        if i >= fmt.len() {
             break;
         }
-        let d = chars[i];
+        let d = fmt[i] as char;
         let meta = cur.meta(&ctx.cfg);
         match d {
             '%' => out.push(b'%'),
@@ -3738,9 +3734,11 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
             }
             'T' | 'A' | 'C' | 'B' => {
                 i += 1;
-                if i >= chars.len() {
+                if i >= fmt.len() {
                     break;
                 }
+                let direct_byte = d as u8;
+                let sub_byte = fmt[i];
                 let field = match d {
                     'T' => TimeField::Modify,
                     'A' => TimeField::Access,
@@ -3752,7 +3750,7 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                 } else {
                     file_time(&meta, field)
                 };
-                let sub = chars[i];
+                let sub = sub_byte as char;
                 if d == 'B' && t_opt.is_none() {
                     // GNU prints nothing for %B when the filesystem does not
                     // report a birth time.
@@ -3851,15 +3849,15 @@ fn format_entry(fmt: &str, ctx: &Ctx, cur: &Current) -> Vec<u8> {
                     Some(v) => push_string_field(&mut out, v.as_bytes(), &spec),
                     None => {
                         out.push(b'%');
-                        out.push(d as u8);
-                        out.push(sub as u8);
+                        out.push(direct_byte);
+                        out.push(sub_byte);
                     }
                 }
             }
             other => {
                 out.push(b'%');
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                let _ = other;
+                out.push(fmt[i]);
             }
         }
         i += 1;
