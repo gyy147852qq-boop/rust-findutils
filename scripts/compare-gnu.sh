@@ -396,6 +396,12 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
   compare_xargs_full "non-UTF-8 -d argv" "m\\xffn:\\xfe:" -d : printf '<%s>'
   compare_xargs_full "non-UTF-8 -I argv" "p\\xffq r\n" -I{} printf '<%s>' 'pre-{}'
   compare_xargs_full "non-UTF-8 -t trace" "a\\xffb\0\\xff\0" -0 -t -n 1 printf '<%s>'
+  printf 'filearg\xfe\n' > "$TMP/raw_in_$'\xff'"
+  compare_xargs_full "non-UTF-8 CLI -a file" "" -a "$TMP/raw_in_$'\xff'" printf '<%s>'
+  compare_xargs_full "non-UTF-8 CLI initial-arg" "item\n" printf '<%s>' $'pre\xff'
+  compare_xargs_full "non-UTF-8 CLI -I pattern" "line\n" -I $'R\xff' printf '[%s]' $'aR\xffb'
+  compare_xargs_full "non-UTF-8 CLI -E sentinel" $'a\nSTOP\xff\nb\n' -E $'STOP\xff' printf '<%s>'
+  compare_xargs_full "non-UTF-8 CLI -t trace" "" -t printf '<%s>' $'pre\xff'
 fi
 
 # -o (--open-tty) needs a controlling terminal; exercise it under `script`

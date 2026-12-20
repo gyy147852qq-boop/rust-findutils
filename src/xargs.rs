@@ -5,7 +5,7 @@
 //! 125 if killed by a signal, 126 if the command could not be run,
 //! 127 if the command was not found, 1 for other errors.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
@@ -149,6 +149,19 @@ impl Arg {
     }
     fn from_bytes(bytes: Vec<u8>) -> Self {
         Arg { bytes }
+    }
+    fn from_os_string(s: OsString) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            Arg {
+                bytes: s.into_vec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Arg::from_str(&s.to_string_lossy())
+        }
     }
     fn as_bytes(&self) -> &[u8] {
         &self.bytes
@@ -325,102 +338,140 @@ fn set_max_lines(o: &mut XargsOptions, n: usize) -> Result<(), String> {
     Ok(())
 }
 
-pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String> {
+/// Parsed command line with raw byte views alongside the public lossy options.
+struct Cli {
+    opts: XargsOptions,
+    cmd: Vec<Arg>,
+    input_file: Option<Arg>,
+    replace: Option<Arg>,
+    eof: Option<Arg>,
+    slot_var: Option<Arg>,
+}
+
+fn lossy_bytes(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn next_raw_arg(args: &[Arg], i: &mut usize, name: &str) -> Result<Vec<u8>, String> {
+    *i += 1;
+    args.get(*i)
+        .map(|a| a.as_bytes().to_vec())
+        .ok_or_else(|| format!("option `{name}' requires an argument"))
+}
+
+fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
     let mut o = XargsOptions::default();
-    let mut cmd: Vec<String> = Vec::new();
-    let mut i = 0;
+    let mut cmd: Vec<Arg> = Vec::new();
+    let mut raw_input: Option<Arg> = None;
+    let mut raw_replace: Option<Arg> = None;
+    let mut raw_eof: Option<Arg> = None;
+    let mut raw_slot: Option<Arg> = None;
+    let mut i = 0usize;
     let mut only_positional = false;
     while i < args.len() {
-        let a = args[i].clone();
+        let a = &args[i];
+        let bytes = a.as_bytes();
         if only_positional {
-            cmd.push(a);
+            cmd.push(a.clone());
             i += 1;
             continue;
         }
-        if a == "--" {
+        if bytes == b"--" {
             only_positional = true;
             i += 1;
             continue;
         }
-        if a == "-" || !a.starts_with('-') {
+        if bytes == b"-" || !bytes.starts_with(b"-") {
             // First non-option begins COMMAND; everything after is positional.
             only_positional = true;
-            cmd.push(a);
+            cmd.push(a.clone());
             i += 1;
             continue;
         }
+        let lossy = a.to_lossy();
         // Clustered short options such as -0rt, -rn2, -I{} or -P0.
-        if !a.starts_with("--") && a.len() > 2 {
-            let bytes = a.as_bytes();
+        if !bytes.starts_with(b"--") && bytes.len() > 2 {
             let mut j = 1usize;
             while j < bytes.len() {
-                let c = bytes[j] as char;
-                let rest = &a[j + 1..];
+                let c = bytes[j];
+                let rest = &bytes[j + 1..];
                 match c {
-                    '0' => o.null = true,
-                    'r' => o.no_run_if_empty = true,
-                    't' => o.verbose = true,
-                    'x' => o.exit_if_size = true,
-                    'o' => o.open_tty = true,
-                    'p' => {
+                    b'0' => o.null = true,
+                    b'r' => o.no_run_if_empty = true,
+                    b't' => o.verbose = true,
+                    b'x' => o.exit_if_size = true,
+                    b'o' => o.open_tty = true,
+                    b'p' => {
                         o.interactive = true;
                         o.verbose = true;
                     }
-                    'e' => {
+                    b'e' => {
                         if rest.is_empty() {
                             o.eof_str = None;
+                            raw_eof = None;
                         } else {
-                            o.eof_str = Some(rest.to_string());
+                            raw_eof = Some(Arg::from_bytes(rest.to_vec()));
+                            o.eof_str = Some(lossy_bytes(rest));
                             break;
                         }
                     }
-                    'i' => {
+                    b'i' => {
                         let v = if rest.is_empty() {
-                            "{}".to_string()
+                            b"{}".to_vec()
                         } else {
-                            rest.to_string()
+                            rest.to_vec()
                         };
-                        set_replace(&mut o, v);
+                        raw_replace = Some(Arg::from_bytes(v.clone()));
+                        set_replace(&mut o, lossy_bytes(&v));
                         break;
                     }
-                    'a' | 'd' | 'E' | 'I' | 'l' | 'L' | 'n' | 'P' | 's' => {
-                        let v = if rest.is_empty() {
-                            i += 1;
-                            match args.get(i) {
-                                Some(v) => v.clone(),
-                                None => {
-                                    return Err(format!("option `-{c}' requires an argument"));
-                                }
-                            }
+                    b'a' | b'd' | b'E' | b'I' | b'l' | b'L' | b'n' | b'P' | b's' => {
+                        let owned = if rest.is_empty() {
+                            next_raw_arg(args, &mut i, &format!("-{}", c as char))?
                         } else {
-                            rest.to_string()
+                            rest.to_vec()
                         };
+                        let v = lossy_bytes(&owned);
                         match c {
-                            'a' => o.input_file = Some(v),
-                            'd' => {
+                            b'a' => {
+                                raw_input = Some(Arg::from_bytes(owned));
+                                o.input_file = Some(v);
+                            }
+                            b'd' => {
                                 o.delimiter = Some(parse_delim("-d", &v)?);
                                 o.null = o.delimiter == Some(0);
                             }
-                            'E' => o.eof_str = if v.is_empty() { None } else { Some(v) },
-                            'I' => set_replace(&mut o, v),
-                            'l' => {
+                            b'E' => {
+                                if owned.is_empty() {
+                                    o.eof_str = None;
+                                    raw_eof = None;
+                                } else {
+                                    raw_eof = Some(Arg::from_bytes(owned));
+                                    o.eof_str = Some(v);
+                                }
+                            }
+                            b'I' => {
+                                raw_replace = Some(Arg::from_bytes(owned));
+                                set_replace(&mut o, v);
+                            }
+                            b'l' => {
                                 let n = parse_usize("-l", &v)?;
                                 set_max_lines(&mut o, n)?;
                             }
-                            'L' => {
+                            b'L' => {
                                 let n = parse_usize("-L", &v)?;
                                 set_max_lines(&mut o, n)?;
                             }
-                            'n' => {
+                            b'n' => {
                                 let n = parse_usize("-n", &v)?;
                                 set_max_args(&mut o, n)?;
                             }
-                            'P' => {
+                            b'P' => {
                                 let n = parse_usize("-P", &v)?;
                                 // GNU treats 0 as "as many processes as possible".
                                 o.max_procs = if n == 0 { usize::MAX } else { n };
                             }
-                            's' => {
+                            b's' => {
                                 let n = parse_usize("-s", &v)?;
                                 if n == 0 {
                                     return Err("value 0 for -s is invalid".to_string());
@@ -431,23 +482,32 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
                         }
                         break;
                     }
-                    _ => return Err(format!("unrecognized option `{a}'")),
+                    _ => return Err(format!("unrecognized option `{lossy}'")),
                 }
                 j += 1;
             }
             i += 1;
             continue;
         }
-        let need_next = |i: &mut usize, name: &str| -> Result<String, String> {
-            *i += 1;
-            args.get(*i)
-                .cloned()
-                .ok_or_else(|| format!("option `{name}' requires an argument"))
+        let (name_bytes, attached): (&[u8], Option<&[u8]>) = if bytes.starts_with(b"--") {
+            match bytes.iter().position(|&b| b == b'=') {
+                Some(eq) => (&bytes[..eq], Some(&bytes[eq + 1..])),
+                None => (bytes, None),
+            }
+        } else {
+            (bytes, None)
         };
-        let (name, attached): (&str, Option<&str>) = match a.find('=') {
-            Some(eq) if a.starts_with("--") => (&a[..eq], Some(&a[eq + 1..])),
-            _ => (a.as_str(), None),
+        let name = match std::str::from_utf8(name_bytes) {
+            Ok(s) => s,
+            Err(_) => return Err(format!("unrecognized option `{lossy}'")),
         };
+        let raw_value =
+            |attached: Option<&[u8]>, i: &mut usize, name: &str| -> Result<Vec<u8>, String> {
+                match attached {
+                    Some(v) => Ok(v.to_vec()),
+                    None => next_raw_arg(args, i, name),
+                }
+            };
         match name {
             "-0" | "--null" => o.null = true,
             "-r" | "--no-run-if-empty" => o.no_run_if_empty = true,
@@ -462,79 +522,67 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
             "--help" => o.help = true,
             "--version" => o.version = true,
             "-a" | "--arg-file" => {
-                o.input_file = Some(match attached {
-                    Some(v) => v.to_string(),
-                    None => need_next(&mut i, name)?,
-                });
+                let v = raw_value(attached, &mut i, name)?;
+                raw_input = Some(Arg::from_bytes(v.clone()));
+                o.input_file = Some(lossy_bytes(&v));
             }
             "-d" | "--delimiter" => {
-                let v = match attached {
-                    Some(v) => v.to_string(),
-                    None => need_next(&mut i, name)?,
-                };
+                let v = raw_value(attached, &mut i, name)?;
+                let v = lossy_bytes(&v);
                 o.delimiter = Some(parse_delim(name, &v)?);
                 o.null = o.delimiter == Some(0);
             }
             "-E" | "--eof" => {
-                let v = match attached {
-                    Some(v) => v.to_string(),
-                    None => need_next(&mut i, name)?,
-                };
-                o.eof_str = if v.is_empty() { None } else { Some(v) };
+                let v = raw_value(attached, &mut i, name)?;
+                if v.is_empty() {
+                    o.eof_str = None;
+                    raw_eof = None;
+                } else {
+                    o.eof_str = Some(lossy_bytes(&v));
+                    raw_eof = Some(Arg::from_bytes(v));
+                }
             }
             "-e" => {
-                o.eof_str = None; // disables EOF string when no argument attached
+                o.eof_str = None;
+                raw_eof = None;
             }
             "-n" | "--max-args" => {
-                let v = match attached {
-                    Some(v) => v.to_string(),
-                    None => need_next(&mut i, name)?,
-                };
+                let v = lossy_bytes(&raw_value(attached, &mut i, name)?);
                 let n = parse_usize(name, &v)?;
                 set_max_args(&mut o, n)?;
             }
             "-L" | "--max-lines" => {
-                let v = match attached {
-                    Some(v) => v.to_string(),
-                    None => need_next(&mut i, name)?,
-                };
+                let v = lossy_bytes(&raw_value(attached, &mut i, name)?);
                 let n = parse_usize(name, &v)?;
                 set_max_lines(&mut o, n)?;
             }
             "-l" => {
-                let v = attached
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "1".to_string());
+                let v = match attached {
+                    Some(v) => lossy_bytes(v),
+                    None => "1".to_string(),
+                };
                 let n = parse_usize(name, &v)?;
                 set_max_lines(&mut o, n)?;
             }
             "-P" | "--max-procs" => {
-                let v = match attached {
-                    Some(v) => v.to_string(),
-                    None => need_next(&mut i, name)?,
-                };
+                let v = lossy_bytes(&raw_value(attached, &mut i, name)?);
                 let n = parse_usize(name, &v)?;
                 // GNU treats 0 as "as many processes as possible".
                 o.max_procs = if n == 0 { usize::MAX } else { n };
             }
             "--process-slot-var" => {
-                let v = match attached {
-                    Some(v) => v.to_string(),
-                    None => need_next(&mut i, name)?,
-                };
+                let v = raw_value(attached, &mut i, name)?;
                 if v.is_empty() {
                     return Err(
                         "option `--process-slot-var' requires a non-empty variable name"
                             .to_string(),
                     );
                 }
-                o.slot_var = Some(v);
+                o.slot_var = Some(lossy_bytes(&v));
+                raw_slot = Some(Arg::from_bytes(v));
             }
             "-s" | "--max-chars" => {
-                let v = match attached {
-                    Some(v) => v.to_string(),
-                    None => need_next(&mut i, name)?,
-                };
+                let v = lossy_bytes(&raw_value(attached, &mut i, name)?);
                 let n = parse_usize(name, &v)?;
                 if n == 0 {
                     return Err("value 0 for -s is invalid".to_string());
@@ -542,28 +590,60 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
                 o.max_chars = n;
             }
             "-I" | "--replace" => {
-                let v = match attached {
-                    Some(v) => v.to_string(),
-                    None => need_next(&mut i, name)?,
-                };
-                set_replace(&mut o, v);
+                let v = raw_value(attached, &mut i, name)?;
+                raw_replace = Some(Arg::from_bytes(v.clone()));
+                set_replace(&mut o, lossy_bytes(&v));
             }
             "-i" => {
-                let v = attached
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "{}".to_string());
-                set_replace(&mut o, v);
+                let v = match attached {
+                    Some(v) => v.to_vec(),
+                    None => b"{}".to_vec(),
+                };
+                raw_replace = Some(Arg::from_bytes(v.clone()));
+                set_replace(&mut o, lossy_bytes(&v));
             }
             other => return Err(format!("unrecognized option `{other}'")),
         }
         i += 1;
     }
-    Ok((o, cmd))
+    // Mutually exclusive options clear the public lossy fields in set_*;
+    // keep the raw views in sync so execution follows the winning option.
+    if o.replace_str.is_none() {
+        raw_replace = None;
+    }
+    if o.eof_str.is_none() {
+        raw_eof = None;
+    }
+    Ok(Cli {
+        opts: o,
+        cmd,
+        input_file: raw_input,
+        replace: raw_replace,
+        eof: raw_eof,
+        slot_var: raw_slot,
+    })
+}
+
+fn parse_args_os(args: &[OsString]) -> Result<Cli, String> {
+    let raw: Vec<Arg> = args.iter().cloned().map(Arg::from_os_string).collect();
+    parse_cli_raw(&raw)
+}
+
+/// Parse command-line arguments into options + a lossy command vector.
+///
+/// `run_os` / `xargs` keep raw argv bytes on Unix; this wrapper preserves the
+/// public string-based API for callers and tests.
+pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String> {
+    let os: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let cli = parse_args_os(&os)?;
+    Ok((cli.opts, cli.cmd.iter().map(Arg::to_lossy).collect()))
 }
 
 /// Tokenize xargs input bytes according to the options.
 pub fn tokenize(input: &[u8], opts: &XargsOptions) -> Result<Vec<Token>, String> {
-    let (tokens, error) = tokenize_partial(input, opts);
+    let eof = opts.eof_str.as_deref().map(str::as_bytes);
+    let replace = opts.replace_str.as_deref().map(str::as_bytes);
+    let (tokens, error) = tokenize_partial_raw(input, opts, eof, replace);
     match error {
         Some(e) => Err(e),
         None => Ok(tokens),
@@ -571,8 +651,14 @@ pub fn tokenize(input: &[u8], opts: &XargsOptions) -> Result<Vec<Token>, String>
 }
 
 /// Tokenize while retaining tokens completed before a syntax error, so the
-/// caller can mimic GNU xargs executing them before dying.
-fn tokenize_partial(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<String>) {
+/// caller can mimic GNU xargs executing them before dying. `eof`/`replace`
+/// carry the raw command-line bytes so non-UTF-8 values work on Unix.
+fn tokenize_partial_raw(
+    input: &[u8],
+    opts: &XargsOptions,
+    eof: Option<&[u8]>,
+    replace: Option<&[u8]>,
+) -> (Vec<Token>, Option<String>) {
     if opts.null || opts.delimiter.is_some() {
         let delim = opts.delimiter.unwrap_or(0);
         let truncate_nul = delim != 0;
@@ -597,23 +683,26 @@ fn tokenize_partial(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
         }
         return (tokens, None);
     }
-    if opts.replace_str.is_some() {
-        tokenize_replace(input, opts)
+    if replace.is_some() {
+        tokenize_replace(input, eof)
     } else {
-        tokenize_default(input, opts)
+        tokenize_default(input, eof)
     }
 }
 
-fn token_matches_eof(tokens: &mut Vec<Token>, opts: &XargsOptions, token: Token) -> bool {
-    if opts
-        .eof_str
-        .as_deref()
-        .is_some_and(|e| e.as_bytes() == token.bytes.as_slice())
-    {
+fn token_matches_eof(tokens: &mut Vec<Token>, eof: Option<&[u8]>, token: Token) -> bool {
+    if eof.is_some_and(|e| e == token.bytes.as_slice()) {
         return true;
     }
     tokens.push(token);
     false
+}
+
+#[cfg(test)]
+fn tokenize_partial(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<String>) {
+    let eof = opts.eof_str.as_deref().map(str::as_bytes);
+    let replace = opts.replace_str.as_deref().map(str::as_bytes);
+    tokenize_partial_raw(input, opts, eof, replace)
 }
 
 fn slice_bytes(raw: &[u8], truncate_nul: bool) -> Vec<u8> {
@@ -653,7 +742,7 @@ fn unmatched_quote_err(q: u8) -> String {
     )
 }
 
-fn tokenize_default(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<String>) {
+fn tokenize_default(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<String>) {
     let mut tokens: Vec<Token> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut item_started = false;
@@ -677,7 +766,7 @@ fn tokenize_default(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
                     if item_started {
                         let counts_line = !prev_c.is_some_and(is_c_blank);
                         let token = Token::new(buf_bytes(&buf), true, counts_line);
-                        if token_matches_eof(&mut tokens, opts, token) {
+                        if token_matches_eof(&mut tokens, eof, token) {
                             stopped = true;
                             break 'input;
                         }
@@ -692,7 +781,7 @@ fn tokenize_default(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
                 b' ' | b'\t' => {
                     if item_started {
                         let token = Token::new(buf_bytes(&buf), false, false);
-                        if token_matches_eof(&mut tokens, opts, token) {
+                        if token_matches_eof(&mut tokens, eof, token) {
                             stopped = true;
                             break 'input;
                         }
@@ -753,7 +842,7 @@ fn tokenize_default(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
     (tokens, error)
 }
 
-fn tokenize_replace(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<String>) {
+fn tokenize_replace(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<String>) {
     let mut tokens: Vec<Token> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut line_started = false;
@@ -773,7 +862,7 @@ fn tokenize_replace(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
                 b'\n' => {
                     if line_started {
                         let token = Token::new(buf_bytes(&buf), true, true);
-                        if token_matches_eof(&mut tokens, opts, token) {
+                        if token_matches_eof(&mut tokens, eof, token) {
                             stopped = true;
                             break 'input;
                         }
@@ -861,17 +950,19 @@ fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<
     out
 }
 
-/// Byte-preserving batch builder used by `run`.
+/// Byte-preserving batch builder used by `run_os`. `replace` carries the raw
+/// `-I` pattern bytes so non-UTF-8 command-line values work on Unix.
 fn build_batches_raw(
     tokens: &[Token],
     opts: &XargsOptions,
-    base_args: &[String],
+    base_args: &[Arg],
+    replace: Option<&[u8]>,
 ) -> Result<Vec<Vec<Arg>>, String> {
-    let base: Vec<Arg> = base_args.iter().map(|s| Arg::from_str(s)).collect();
+    let base: Vec<Arg> = base_args.to_vec();
     let base_cost: usize = base.iter().map(arg_cost).sum();
     let mut batches: Vec<Vec<Arg>> = Vec::new();
 
-    if let Some(rep) = &opts.replace_str {
+    if let Some(rep) = replace {
         // One logical line per invocation; substitute rep in base_args.
         let mut lines: Vec<Vec<Vec<u8>>> = Vec::new();
         let mut cur: Vec<Vec<u8>> = Vec::new();
@@ -896,13 +987,7 @@ fn build_batches_raw(
             }
             let args: Vec<Arg> = base
                 .iter()
-                .map(|a| {
-                    Arg::from_bytes(replace_all_bytes(
-                        a.as_bytes(),
-                        rep.as_bytes(),
-                        &replacement,
-                    ))
-                })
+                .map(|a| Arg::from_bytes(replace_all_bytes(a.as_bytes(), rep, &replacement)))
                 .collect();
             let cost: usize = args.iter().map(arg_cost).sum();
             if cost > opts.max_chars {
@@ -920,7 +1005,7 @@ fn build_batches_raw(
     let max_lines = opts.max_lines;
     // GNU implies -x when -L (or -I) is in effect; an explicit -x always
     // sticks even if a later mutually exclusive option clears -L/-I.
-    let exit_if_size = opts.exit_if_size || opts.replace_str.is_some() || max_lines.is_some();
+    let exit_if_size = opts.exit_if_size || replace.is_some() || max_lines.is_some();
     let mut cur: Vec<Arg> = Vec::new();
     let mut cur_cost = base_cost;
     let mut cur_lines = 0usize;
@@ -981,7 +1066,9 @@ pub fn build_batches(
     opts: &XargsOptions,
     base_args: &[String],
 ) -> Result<Vec<Vec<String>>, String> {
-    build_batches_raw(tokens, opts, base_args).map(|batches| {
+    let base: Vec<Arg> = base_args.iter().map(|s| Arg::from_str(s)).collect();
+    let replace = opts.replace_str.as_deref().map(str::as_bytes);
+    build_batches_raw(tokens, opts, &base, replace).map(|batches| {
         batches
             .into_iter()
             .map(|args| args.into_iter().map(|a| a.to_lossy()).collect())
@@ -1227,7 +1314,7 @@ fn confirm_interactive(args: &[Arg]) -> bool {
     }
 }
 
-fn run_one(args: &[Arg], opts: &XargsOptions, slot: usize) -> i32 {
+fn run_one(args: &[Arg], opts: &XargsOptions, slot: usize, slot_var: Option<&OsStr>) -> i32 {
     if opts.interactive {
         if !confirm_interactive(args) {
             return 0;
@@ -1259,7 +1346,7 @@ fn run_one(args: &[Arg], opts: &XargsOptions, slot: usize) -> i32 {
     } else {
         cmd.stdin(Stdio::null());
     }
-    if let Some(var) = &opts.slot_var {
+    if let Some(var) = slot_var {
         cmd.env(var, slot.to_string());
     }
     match cmd.status() {
@@ -1285,14 +1372,14 @@ fn status_code(st: ExitStatus, prog: &str) -> i32 {
     }
 }
 
-fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions) -> i32 {
+fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions, slot_var: Option<&OsStr>) -> i32 {
     // `-P 0` is stored as usize::MAX ("as many as possible"); one worker per
     // batch is the effective upper bound and keeps channel sizing finite.
     let max_procs = opts.max_procs.min(batches.len()).max(1);
     if max_procs <= 1 || batches.len() <= 1 {
         let mut agg = Agg { code: 0 };
         for b in &batches {
-            let c = run_one(b, opts, 0);
+            let c = run_one(b, opts, 0, slot_var);
             agg.merge(c);
             if c == 124 || c == 126 || c == 127 {
                 break;
@@ -1305,12 +1392,14 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions) -> i32 {
     let job_rx = Arc::new(std::sync::Mutex::new(job_rx));
     let (res_tx, res_rx) = mpsc::channel::<i32>();
     let opts_ref = opts.clone();
+    let slot_var_owned: Option<OsString> = slot_var.map(|s| s.to_os_string());
     let mut handles = Vec::new();
     for slot in 0..max_procs {
         let rx = Arc::clone(&job_rx);
         let tx = res_tx.clone();
         let stop_flag = Arc::clone(&stop);
         let o = opts_ref.clone();
+        let slot_var_thread = slot_var_owned.clone();
         handles.push(thread::spawn(move || loop {
             if stop_flag.load(Ordering::SeqCst) {
                 break;
@@ -1326,7 +1415,7 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions) -> i32 {
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
-            let c = run_one(&job, &o, slot);
+            let c = run_one(&job, &o, slot, slot_var_thread.as_deref());
             if c == 124 {
                 stop_flag.store(true, Ordering::SeqCst);
             }
@@ -1372,9 +1461,23 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions) -> i32 {
     agg.code
 }
 
-/// Entry point for the `xargs` binary. Returns the process exit code.
+/// Entry point for string callers; equivalent to `run_os` for UTF-8 argv.
 pub fn run(args: Vec<String>) -> i32 {
-    let (mut opts, cmd) = match parse_args(&args) {
+    run_os(args.into_iter().map(OsString::from).collect())
+}
+
+/// Entry point for the `xargs` binary. Returns the process exit code.
+/// On Unix, `OsString` argv bytes are preserved verbatim for COMMAND,
+/// INITIAL-ARGS, `-a FILE`, `-I`/`-E` patterns and `--process-slot-var`.
+pub fn run_os(args: Vec<OsString>) -> i32 {
+    let Cli {
+        mut opts,
+        cmd,
+        input_file,
+        replace,
+        eof,
+        slot_var,
+    } = match parse_args_os(&args) {
         Ok(v) => v,
         Err(e) => {
             let _ = writeln!(io::stderr(), "xargs: {e}");
@@ -1446,32 +1549,36 @@ pub fn run(args: Vec<String>) -> i32 {
             "Maximum parallelism (--max-procs must be no greater): {MAX_PROC_MAX}"
         );
     }
-    let base_args: Vec<String> = if cmd.is_empty() {
-        vec!["echo".to_string()]
+    let base_args: Vec<Arg> = if cmd.is_empty() {
+        vec![Arg::from_str("echo")]
     } else {
         cmd
     };
     let mut input = Vec::new();
-    let read_res = match opts.input_file.as_deref() {
-        Some("-") | None => io::stdin().lock().read_to_end(&mut input).map(|_| ()),
-        Some(f) => File::open(f).and_then(|mut file| file.read_to_end(&mut input).map(|_| ())),
+    let read_res = match input_file.as_ref() {
+        Some(a) if a.as_bytes() != b"-" => File::open(a.to_os_string())
+            .and_then(|mut file| file.read_to_end(&mut input).map(|_| ())),
+        _ => io::stdin().lock().read_to_end(&mut input).map(|_| ()),
     };
     if let Err(e) = read_res {
         let _ = writeln!(io::stderr(), "xargs: failed to read input: {e}");
         return 1;
     }
-    let (tokens, token_error) = tokenize_partial(&input, &opts);
-    let batches = match build_batches_raw(&tokens, &opts, &base_args) {
+    let eof_bytes = eof.as_ref().map(|a| a.as_bytes());
+    let rep_bytes = replace.as_ref().map(|a| a.as_bytes());
+    let (tokens, token_error) = tokenize_partial_raw(&input, &opts, eof_bytes, rep_bytes);
+    let batches = match build_batches_raw(&tokens, &opts, &base_args, rep_bytes) {
         Ok(b) => b,
         Err(e) => {
             let _ = writeln!(io::stderr(), "xargs: {e}");
             return 1;
         }
     };
+    let slot_var_os: Option<OsString> = slot_var.as_ref().map(Arg::to_os_string);
     let code = if batches.is_empty() || (token_error.is_some() && tokens.is_empty()) {
         0
     } else {
-        execute_batches(batches, &opts)
+        execute_batches(batches, &opts, slot_var_os.as_deref())
     };
     if let Some(e) = token_error {
         // GNU xargs flushes completed arguments before reporting a syntax
@@ -1899,6 +2006,10 @@ mod tests {
         assert_eq!(te[0].bytes, b"a\xffb");
     }
 
+    fn raw_base(parts: &[&str]) -> Vec<Arg> {
+        parts.iter().map(|s| Arg::from_str(s)).collect()
+    }
+
     #[test]
     fn raw_batches_preserve_non_utf8_and_replace() {
         let o = XargsOptions {
@@ -1906,7 +2017,7 @@ mod tests {
             ..Default::default()
         };
         let t = tokenize(b"a\xffb c\n", &o).unwrap();
-        let b = build_batches_raw(&t, &o, &["printf".to_string(), "<%s>".to_string()]).unwrap();
+        let b = build_batches_raw(&t, &o, &raw_base(&["printf", "<%s>"]), None).unwrap();
         assert_eq!(b.len(), 2);
         assert_eq!(b[0][2].as_bytes(), b"a\xffb");
         assert_eq!(b[1][2].as_bytes(), b"c");
@@ -1920,7 +2031,7 @@ mod tests {
             ..Default::default()
         };
         let ti = tokenize(b"p\xffq r\n", &oi).unwrap();
-        let bi = build_batches_raw(&ti, &oi, &["pre-{}".to_string(), "{}".to_string()]).unwrap();
+        let bi = build_batches_raw(&ti, &oi, &raw_base(&["pre-{}", "{}"]), Some(b"{}")).unwrap();
         assert_eq!(bi[0][0].as_bytes(), b"pre-p\xffq r");
         assert_eq!(bi[0][1].as_bytes(), b"p\xffq r");
 
@@ -1931,9 +2042,57 @@ mod tests {
             max_chars: 5,
             ..Default::default()
         };
-        let bc = build_batches_raw(&tc, &oc, &["e".to_string()]).unwrap();
+        let bc = build_batches_raw(&tc, &oc, &raw_base(&["e"]), None).unwrap();
         assert_eq!(bc.len(), 1);
         assert_eq!(bc[0][1].as_bytes(), b"x\xff");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_argv_retains_raw_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let os = |b: &[u8]| OsString::from_vec(b.to_vec());
+        // -I PATTERN, attached and separate forms, plus COMMAND/INITIAL-ARGS.
+        let cli = parse_args_os(&[
+            os(b"-I"),
+            os(b"R\xff"),
+            os(b"tool\xfe"),
+            os(b"pre-R\xff-suf"),
+        ])
+        .unwrap();
+        assert_eq!(cli.replace.as_ref().unwrap().as_bytes(), b"R\xff");
+        assert_eq!(cli.cmd[0].as_bytes(), b"tool\xfe");
+        assert_eq!(cli.cmd[1].as_bytes(), b"pre-R\xff-suf");
+        // The public lossy option field remains populated for API callers.
+        assert_eq!(cli.opts.replace_str.as_deref(), Some("R\u{fffd}"));
+
+        // -E raw sentinel, -a raw input path, --process-slot-var raw name.
+        let cli = parse_args_os(&[
+            os(b"-E"),
+            os(b"E\xff"),
+            os(b"-a"),
+            os(b"/tmp/in\xff"),
+            os(b"--process-slot-var=SLOT\xff"),
+            os(b"--replace={\xff}"),
+            os(b"echo"),
+        ])
+        .unwrap();
+        assert_eq!(cli.eof.as_ref().unwrap().as_bytes(), b"E\xff");
+        assert_eq!(cli.input_file.as_ref().unwrap().as_bytes(), b"/tmp/in\xff");
+        assert_eq!(cli.slot_var.as_ref().unwrap().as_bytes(), b"SLOT\xff");
+        assert_eq!(cli.replace.as_ref().unwrap().as_bytes(), b"{\xff}");
+
+        // Short attached form -I{} and long --eof=... keep raw bytes too.
+        let cli = parse_args_os(&[os(b"-0EB\xff"), os(b"--eof=C\xfe"), os(b"echo")]).unwrap();
+        assert_eq!(cli.eof.as_ref().unwrap().as_bytes(), b"C\xfe");
+        // -n clears an earlier -I; the raw pattern must be dropped as well.
+        let cli = parse_args_os(&[os(b"-I"), os(b"R\xff"), os(b"-n2"), os(b"echo")]).unwrap();
+        assert!(cli.opts.replace_str.is_none());
+        assert!(cli.replace.is_none());
+        // -e clears a prior -E raw sentinel.
+        let cli = parse_args_os(&[os(b"-E"), os(b"E\xff"), os(b"-e"), os(b"echo")]).unwrap();
+        assert!(cli.eof.is_none());
     }
 
     #[test]

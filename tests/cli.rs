@@ -903,6 +903,135 @@ fn xargs_preserves_non_utf8_input_bytes() {
     );
 }
 
+// On Linux, argv and filenames are raw bytes: xargs must preserve non-UTF-8
+// bytes in its own options and command line as well as in stdin items.
+#[cfg(target_os = "linux")]
+#[test]
+fn xargs_preserves_non_utf8_cli_argv() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    let raw = |b: &[u8]| OsString::from_vec(b.to_vec());
+    let t = TempTree::new("xargs-cli-raw");
+    fs::write(t.root.join(raw(b"in_\xff.txt")), b"arg\xfe\n").unwrap();
+
+    // Raw -a FILE path, raw INITIAL-ARGS, stdout passed through verbatim.
+    let o = Command::new(XARGS)
+        .arg("-a")
+        .arg(t.root.join(raw(b"in_\xff.txt")))
+        .arg("printf")
+        .arg("<%s>")
+        .arg(raw(b"init\xff"))
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, b"<init\xff><arg\xfe>");
+
+    // Raw COMMAND path (symlink to /bin/echo with an invalid byte).
+    let raw_cmd = t.root.join(raw(b"cmd_\xff"));
+    symlink("/bin/echo", &raw_cmd).unwrap();
+    let mut child = Command::new(XARGS)
+        .arg(&raw_cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"z\xfe\n").unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, b"z\xfe\n");
+
+    // Raw -I replacement pattern and raw -E logical EOF sentinel.
+    let mut child = Command::new(XARGS)
+        .args(["-I"])
+        .arg(raw(b"R\xff"))
+        .arg("printf")
+        .arg("[%s]")
+        .arg(raw(b"pre-R\xff-suf"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"val\xfe\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"[pre-val\xfe-suf]");
+
+    let mut child = Command::new(XARGS)
+        .args(["-E"])
+        .arg(raw(b"STOP\xff"))
+        .arg("printf")
+        .arg("<%s>")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"a\nSTOP\xff\nb\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"<a>");
+
+    // -t trace quotes invalid bytes from CLI argv, not just stdin items.
+    let o = Command::new(XARGS)
+        .arg("-t")
+        .arg("printf")
+        .arg("<%s>")
+        .arg(raw(b"init\xff"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"<init\xff>");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("'init'$'\\377'"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // Raw --process-slot-var NAME reaches the child environment intact.
+    let o = Command::new(XARGS)
+        .arg("--process-slot-var")
+        .arg(raw(b"SLOT_\xff"))
+        .arg("env")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        o.stdout
+            .windows(b"SLOT_\xff=0".len())
+            .any(|w| w == b"SLOT_\xff=0"),
+        "stdout={}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+}
+
 #[test]
 fn xargs_help_and_version() {
     let o = run_xargs(&s(&["--help"]), b"");
@@ -1505,9 +1634,11 @@ fn find_fractional_time_predicates() {
         .write(true)
         .open(t.path("two.dat"))
         .unwrap();
-    // 2 days + 1s: keeps almost a minute of headroom before the upper edge
-    // of the -mmin window for 2880.999 (the exact window for N minutes is
-    // [60*(N-1), 60*N) seconds old), while staying above 2880.001's window.
+    // 2 days + 1s sits near the middle of the 1-day-wide -mtime windows
+    // (and of the fractional 1.5 / 2.5 windows) used below, so the test is
+    // robust even when the machine is busy. Minute windows are only 60s wide
+    // and are covered by the GNU differential script instead of wall-clock
+    // assertions here.
     let modified = SystemTime::now() - Duration::from_secs(2 * 86_400 + 1);
     f.set_times(FileTimes::new().set_modified(modified))
         .unwrap();
@@ -1522,11 +1653,6 @@ fn find_fractional_time_predicates() {
         ("-2", false),
         ("-2.5", true),
         ("-3", true),
-        ("2880.001", false), // -mmin exact window [(n-1)*60, n*60)
-        ("2880.999", true),  // -mmin
-        ("2881", true),      // -mmin
-        ("-2881", true),     // -mmin
-        ("+2881", false),    // -mmin
     ];
     for (spec, expected) in cases {
         let flag = if spec.trim_start_matches(['+', '-']).parse::<f64>().unwrap() >= 100.0 {

@@ -7,8 +7,8 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
-- Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion; xargs also carries input items as raw bytes on Unix (default/quote tokenization, `-0`, `-d`, `-I`, `-E`, child argv, `-t` trace and `-s` accounting)
-- 42 unit tests + 35–51 end-to-end CLI tests + a differential test script against GNU findutils (215–222 cases)
+- Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion; xargs also carries both input items and its own command-line arguments (`-a FILE`, `-I`, `-E`, `--process-slot-var`, COMMAND and INITIAL-ARGS) as raw bytes on Unix (default/quote tokenization, `-0`, `-d`, `-I`, `-E`, child argv, `-t` trace and `-s` accounting)
+- 42–43 unit tests + 35–52 end-to-end CLI tests + a differential test script against GNU findutils (220–227 cases)
 
 ## Prebuilt binaries
 
@@ -134,7 +134,7 @@ xargs [OPTION]... COMMAND [INITIAL-ARGS]...
 | `--show-limits` | Print environment size, POSIX `ARG_MAX` bounds, buffer size and maximum parallelism to stderr, then continue running normally |
 | `--help`, `--version` | Informational output |
 
-Default command is `echo`. Input tokenization follows GNU xargs: whitespace-separated, with single/double quotes and backslash escapes (backslashes inside quotes are literal; a trailing backslash at EOF is dropped; an escaped newline is kept inside the argument; CR is an ordinary character). NUL bytes in default/replace mode trigger a one-time warning and truncate the affected item; `-d` truncates items at embedded NULs silently. An unmatched quote is an error after already-completed arguments have been executed. Short options may be clustered (`-0rt`, `-rn2`, `-I{}`). `-I`/`-i`, `-n` and `-L` are mutually exclusive: the last one given wins and a warning is printed to stderr; both `-I` and `-L` imply `-x` (oversized argument lines are an error). `-s` is checked against the environment-adjusted `ARG_MAX` limit: values above the POSIX maximum are clamped with a warning (`value ... for -s option should be <= ...`) and execution continues; `-t`/`-p` echo commands using GNU's shell-escape quoting (single/double quotes, `$'...'` escapes for control characters and invalid UTF-8 bytes, and `?`-prompts for `-p`). On Unix, input items are carried as raw bytes end-to-end (including quote parsing, `-0`/`-d`, `-I` substitution, `-E` matching, child argv, trace quoting and `-s` accounting), so non-UTF-8 file names from `find -print0` survive; on Windows child argv is Unicode and non-UTF-8 input bytes are converted lossily. If environment variables alone exhaust `ARG_MAX`, xargs reports `environment is too large for exec` and exits 1.
+Default command is `echo`. Input tokenization follows GNU xargs: whitespace-separated, with single/double quotes and backslash escapes (backslashes inside quotes are literal; a trailing backslash at EOF is dropped; an escaped newline is kept inside the argument; CR is an ordinary character). NUL bytes in default/replace mode trigger a one-time warning and truncate the affected item; `-d` truncates items at embedded NULs silently. An unmatched quote is an error after already-completed arguments have been executed. Short options may be clustered (`-0rt`, `-rn2`, `-I{}`). `-I`/`-i`, `-n` and `-L` are mutually exclusive: the last one given wins and a warning is printed to stderr; both `-I` and `-L` imply `-x` (oversized argument lines are an error). `-s` is checked against the environment-adjusted `ARG_MAX` limit: values above the POSIX maximum are clamped with a warning (`value ... for -s option should be <= ...`) and execution continues; `-t`/`-p` echo commands using GNU's shell-escape quoting (single/double quotes, `$'...'` escapes for control characters and invalid UTF-8 bytes, and `?`-prompts for `-p`). On Unix, input items and xargs's own argv are carried as raw bytes end-to-end (including `-a FILE`, the `-I` replacement pattern, `-E` matching, `--process-slot-var`, COMMAND/INITIAL-ARGS, `-0`/`-d`, child argv, trace quoting and `-s` accounting), so non-UTF-8 file names from `find -print0` and non-UTF-8 CLI arguments survive; on Windows child argv is Unicode and non-UTF-8 input bytes are converted lossily. If environment variables alone exhaust `ARG_MAX`, xargs reports `environment is too large for exec` and exits 1.
 
 ### Exit status
 
@@ -170,8 +170,8 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 42 unit tests + CLI tests: 35 on Windows, 48 on macOS, 51 on Linux
-bash scripts/compare-gnu.sh   # differential test against GNU findutils (215 cases, 222 when GNU reports birth time)
+cargo test              # 42–43 unit tests + CLI tests: 35 on Windows, 48 on macOS, 52 on Linux
+bash scripts/compare-gnu.sh   # differential test against GNU findutils (220 cases, 227 when GNU reports birth time)
 cargo test --target x86_64-unknown-linux-musl   # static-musl build is also exercised in CI
 ```
 
@@ -191,7 +191,7 @@ The differential script builds a fixture tree, runs the same command lines throu
 - `-ok`/`-okdir`/`-p` read confirmation from the terminal (`/dev/tty` / `CONIN$`), falling back to "no" when unavailable.
 - `-O` optimization levels and `-D` debug options are accepted and ignored.
 - xargs `-s` accounting is a byte-count approximation of GNU's `execvp` `ARG_MAX` accounting; `--show-limits` and `-s` clamping use the system `ARG_MAX` minus the environment size and 2048-byte headroom (matching GNU 4.9), but batches may still be split slightly differently than GNU's exact `execvp` accounting.
-- On Unix, xargs preserves non-UTF-8 bytes from input items end-to-end, but its own command-line arguments (`-a FILE`, the `-I` replacement string, COMMAND and INITIAL-ARGS) still pass through a lossy UTF-8 conversion at startup.
+- On Windows, xargs command-line arguments and input items are Unicode; any non-Unicode bytes are converted lossily (Unix keeps raw bytes end-to-end).
 - xargs `-o` opens `/dev/tty` (`CONIN$` on Windows) in the child; when no controlling terminal is available it prints an error and exits 1 instead of aborting like GNU.
 - Birth-time (`B`) support relies on the platform metadata API (`statx`/`st_birthtime`/Win32 creation time). When the filesystem does not report a birth time, `%B` prints nothing (GNU 4.9's `%B@` emits a degenerate negative timestamp), `-newerXY` with `X=B` does not match, and a reference file with `Y=B` is an error.
 
