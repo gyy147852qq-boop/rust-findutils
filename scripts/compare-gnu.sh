@@ -57,6 +57,18 @@ printf 'ignored' > "$TMP/tree/target/t.txt"
 touch -t 202001020304.05 "$TMP/tree/old_a.dat" 2>/dev/null || true
 touch -t 202101020304.05 "$TMP/tree/new_b.dat" 2>/dev/null || true
 : > "$TMP/tree/two_days.dat"
+: > "$TMP/tree/aa.txt"
+: > "$TMP/tree/ab.txt"
+: > "$TMP/tree/abab.txt"
+: > "$TMP/tree/abaabb"
+: > "$TMP/tree/foo"
+: > "$TMP/tree/foo-bar"
+: > "$TMP/tree/foo_bar"
+: > "$TMP/tree/foobar"
+: > "$TMP/tree/afoo"
+if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+  : > "$TMP/tree/aA.txt"
+fi
 touch -d '2 days ago' "$TMP/tree/two_days.dat" 2>/dev/null || true
 : > "$TMP/tree/yesterday.dat"
 touch -d 'yesterday 12:00' "$TMP/tree/yesterday.dat" 2>/dev/null || true
@@ -134,6 +146,26 @@ compare "regextype awk posix class"       "$T" -regextype awk -regex '.*[[:alpha
 compare "regextype emacs brace literal"   "$T" -regextype emacs -regex '.*[a-z]\{1\}\.log'
 compare "regex invalid expression"        "$T" -regextype posix-extended -regex '('
 compare "regextype unknown"               "$T" -regextype bogus -regex '.*'
+compare "regex emacs backref"             "$T" -regex '.*\(.\)\1\.txt'
+compare "regex emacs repeated group backref" "$T" -regex '.*\(a\)*\1.*'
+compare "regex emacs pair backref"        "$T" -regex '.*\(ab\)*\1.*'
+compare "regex basic backref"             "$T" -regextype posix-basic -regex '.*\(.\)\1\.txt'
+compare "regex extended backref"          "$T" -regextype posix-extended -regex '.*(.)\1\.txt'
+compare "regex extended backref iregex"   "$T" -regextype posix-extended -iregex '.*(a)\1.*'
+compare "regex emacs word boundary"       "$T" -regex '.*\bfoo\b.*'
+compare "regex emacs non-boundary"        "$T" -regex '.*\Bfoo.*'
+compare "regex emacs word start"          "$T" -regex '.*\<foo.*'
+compare "regex emacs word end"            "$T" -regex '.*foo\>.*'
+compare "regex basic word boundary"       "$T" -regextype posix-basic -regex '.*\bfoo\b.*'
+compare "regex extended word edges"       "$T" -regextype posix-extended -regex '.*\<foo\>.*'
+compare "regex emacs collating symbol"    "$T" -regex '.*[[.a.]]\.txt'
+compare "regex emacs equivalence class"   "$T" -regex '.*[[=a=]]\.txt'
+compare "regex emacs collating range"     "$T" -regex '.*[[.a.]-[.b.]]\..*'
+compare "regex extended equivalence"      "$T" -regextype posix-extended -regex '.*[[=a=]]\.txt'
+compare "regex invalid backref"           "$T" -regex '\1'
+compare "regex stale branch backref"      "$T" -regex '.*\(a\)\|\1.*'
+compare "regex invalid collating element" "$T" -regex '[[.ch.]]'
+compare "regex equivalence range error"   "$T" -regex '[[=a=]-[=b=]]'
 compare "lname"                           "$T" -lname 'a.txt'
 compare "mtime 0"                         "$T" -name a.txt -mtime 0
 compare "mtime +1"                        "$T" -name a.txt -mtime +1

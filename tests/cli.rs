@@ -296,6 +296,95 @@ fn find_path_and_regex() {
 }
 
 #[test]
+fn find_regex_backrefs_boundaries_and_collating() {
+    let t = TempTree::new("regex");
+    for name in [
+        "aa.txt", "ab.txt", "foo", "foo-bar", "foo_bar", "foobar", "afoo",
+    ] {
+        t.file(name, "");
+    }
+
+    // Backreferences work in Emacs, Basic, and Extended syntaxes.
+    let o = run_find(&[&t.root_s(), "-regex", ".*[\\\\/]\\(.\\)\\1\\.txt"]);
+    assert_eq!(out_lines(&o), vec![t.s("aa.txt")]);
+    let o = run_find(&[
+        &t.root_s(),
+        "-regextype",
+        "posix-basic",
+        "-regex",
+        ".*[\\\\/]\\(.\\)\\1\\.txt",
+    ]);
+    assert_eq!(out_lines(&o), vec![t.s("aa.txt")]);
+    let o = run_find(&[
+        &t.root_s(),
+        "-regextype",
+        "posix-extended",
+        "-regex",
+        ".*[\\\\/](.)\\1\\.txt",
+    ]);
+    assert_eq!(out_lines(&o), vec![t.s("aa.txt")]);
+
+    // Word boundaries, starts, and ends treat `_` as a word character.
+    let o = run_find(&[&t.root_s(), "-regex", ".*[\\\\/]foo\\b.*"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("foo"), t.s("foo-bar")])
+    );
+    let o = run_find(&[&t.root_s(), "-regex", ".*[\\\\/]\\<foo.*"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![
+            t.s("foo"),
+            t.s("foo-bar"),
+            t.s("foo_bar"),
+            t.s("foobar")
+        ])
+    );
+    let o = run_find(&[&t.root_s(), "-regex", ".*[\\\\/].*foo\\>.*"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("afoo"), t.s("foo"), t.s("foo-bar")])
+    );
+    let o = run_find(&[&t.root_s(), "-regex", ".*[\\\\/]a\\Bfoo.*"]);
+    assert_eq!(out_lines(&o), vec![t.s("afoo")]);
+
+    // Single-character collating symbols, equivalence classes, and ranges.
+    let o = run_find(&[&t.root_s(), "-regex", ".*[\\\\/][[.a.]]a\\.txt"]);
+    assert_eq!(out_lines(&o), vec![t.s("aa.txt")]);
+    let o = run_find(&[&t.root_s(), "-regex", ".*[\\\\/][[=a=]]a\\.txt"]);
+    assert_eq!(out_lines(&o), vec![t.s("aa.txt")]);
+    let o = run_find(&[&t.root_s(), "-regex", ".*[\\\\/][[.a.]-[.b.]].*\\.txt"]);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        sorted(vec![t.s("aa.txt"), t.s("ab.txt")])
+    );
+    // Extended syntax keeps the same POSIX class operators.
+    let o = run_find(&[
+        &t.root_s(),
+        "-regextype",
+        "posix-extended",
+        "-regex",
+        ".*[\\\\/][[=a=]][[=a=]]\\.txt",
+    ]);
+    assert_eq!(out_lines(&o), vec![t.s("aa.txt")]);
+
+    // Malformed references/collating elements fail compilation like GNU.
+    let o = run_find(&[&t.root_s(), "-regex", "\\1"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr)
+        .contains("failed to compile regular expression '\\1': Invalid back reference"));
+    let o = run_find(&[&t.root_s(), "-regex", ".*\\(a\\)\\|\\1.*"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Invalid back reference"));
+    let o = run_find(&[&t.root_s(), "-regex", "[[.ch.]]"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Invalid collation character"));
+    let o = run_find(&[&t.root_s(), "-regex", "[[=a=]-[=b=]]"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Invalid range end"));
+}
+
+#[test]
 fn find_size_and_empty() {
     let t = build_tree();
     let o = run_find(&[&t.root_s(), "-type", "f", "-size", "0c"]);

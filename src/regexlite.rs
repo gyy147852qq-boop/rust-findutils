@@ -14,9 +14,12 @@
 //!   `( ) | + ? {m,n}` are operators and backslashes quote them.
 //!
 //! Common to all syntaxes: `. ^ $ *`, bracket expressions `[abc]`, `[^a-z]`,
-//! POSIX classes `[[:digit:]]` (also `[[:^digit:]]`), escapes `\d \D \w \W
-//! \s \S \t \n \r`, and GNU-style `\w`/`\s` classes. Matching is whole-string
-//! (anchored at both ends), mirroring GNU `find -regex`.
+//! POSIX classes `[[:digit:]]` (also `[[:^digit:]]`), collating symbols
+//! `[[.a.]]` and equivalence classes `[[=a=]]` (single-character elements),
+//! escapes `\d \D \w \W \s \S \t \n \r`, word boundaries `\b \B`, word
+//! starts/ends `\< \>`, and backreferences `\1`..`\9` to earlier groups.
+//! Matching is whole-string (anchored at both ends), mirroring GNU
+//! `find -regex`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegexSyntax {
@@ -53,6 +56,16 @@ enum Node {
     },
     Start,
     End,
+    Group {
+        index: usize,
+        node: Box<Node>,
+    },
+    Backref(usize),
+    WordBoundary {
+        negated: bool,
+    },
+    WordStart,
+    WordEnd,
     Seq(Vec<Node>),
     Alt(Vec<Node>),
     Repeat {
@@ -132,6 +145,7 @@ impl PosixClass {
 enum ClassItem {
     Ch(char),
     Range(char, char),
+    Equiv(char),
     Digit(bool),
     Word(bool),
     Space(bool),
@@ -151,6 +165,10 @@ struct Parser {
     pos: usize,
     ignore_case: bool,
     syntax: RegexSyntax,
+    group_count: usize,
+    /// Whether each numbered group has been closed earlier in the current
+    /// parse branch (GNU rejects forward/external-branch backreferences).
+    defined: Vec<bool>,
 }
 
 impl Parser {
@@ -199,16 +217,37 @@ impl Parser {
         }
     }
     fn parse_alt(&mut self) -> Result<Node, String> {
-        let mut branches = vec![self.parse_seq()?];
-        while self.at_alt() {
-            if self.syntax == RegexSyntax::Extended {
-                self.next();
-            } else {
-                self.next();
-                self.next();
+        let base_defined = self.defined.clone();
+        let mut merged = base_defined.clone();
+        let mut branches = Vec::new();
+        loop {
+            // Groups defined in one alternation branch are not visible as
+            // backreferences from another branch (glibc/GNU semantics).
+            self.defined = base_defined.clone();
+            self.defined.resize(self.group_count + 1, false);
+            let branch = self.parse_seq()?;
+            branches.push(branch);
+            if self.defined.len() > merged.len() {
+                merged.resize(self.defined.len(), false);
             }
-            branches.push(self.parse_seq()?);
+            for (i, &is_defined) in self.defined.iter().enumerate() {
+                if is_defined {
+                    merged[i] = true;
+                }
+            }
+            if self.at_alt() {
+                if self.syntax == RegexSyntax::Extended {
+                    self.next();
+                } else {
+                    self.next();
+                    self.next();
+                }
+            } else {
+                break;
+            }
         }
+        self.defined = merged;
+        self.defined.resize(self.group_count + 1, false);
         Ok(if branches.len() == 1 {
             branches.pop().unwrap()
         } else {
@@ -239,6 +278,9 @@ impl Parser {
                 self.next();
                 self.next();
             }
+            self.group_count += 1;
+            let index = self.group_count;
+            self.defined.push(false);
             let inner = self.parse_alt()?;
             if !self.at_group_close() {
                 return Err("Unmatched ( or \\(".to_string());
@@ -249,7 +291,14 @@ impl Parser {
                 self.next();
                 self.next();
             }
-            return Ok(inner);
+            if self.defined.len() <= index {
+                self.defined.resize(index + 1, false);
+            }
+            self.defined[index] = true;
+            return Ok(Node::Group {
+                index,
+                node: Box::new(inner),
+            });
         }
         let c = self
             .next()
@@ -302,6 +351,18 @@ impl Parser {
                 neg: true,
                 items: vec![ClassItem::Space(false)],
             }),
+            'b' => Ok(Node::WordBoundary { negated: false }),
+            'B' => Ok(Node::WordBoundary { negated: true }),
+            '<' => Ok(Node::WordStart),
+            '>' => Ok(Node::WordEnd),
+            '1'..='9' => {
+                let index = (e as u8 - b'0') as usize;
+                if index < self.defined.len() && self.defined[index] {
+                    Ok(Node::Backref(index))
+                } else {
+                    Err("Invalid back reference".to_string())
+                }
+            }
             't' => Ok(Node::Char('\t')),
             'n' => Ok(Node::Char('\n')),
             'r' => Ok(Node::Char('\r')),
@@ -318,6 +379,47 @@ impl Parser {
                 Err("Unmatched ) or \\)".to_string())
             }
             other => Ok(Node::Char(self.fold(other))),
+        }
+    }
+    fn parse_range_end(&mut self) -> Result<char, String> {
+        let hi = self
+            .next()
+            .ok_or_else(|| "Unmatched [, [^, [:, [., or [=".to_string())?;
+        if hi == '\\' {
+            let e = self
+                .next()
+                .ok_or_else(|| "Trailing backslash".to_string())?;
+            let ch = match e {
+                't' => '\t',
+                'n' => '\n',
+                'r' => '\r',
+                other => other,
+            };
+            Ok(self.fold(ch))
+        } else if hi == '[' && self.peek() == Some('.') {
+            self.next();
+            let mut name = String::new();
+            let mut closed = false;
+            while let Some(x) = self.next() {
+                if x == '.' && self.peek() == Some(']') {
+                    self.next();
+                    closed = true;
+                    break;
+                }
+                name.push(x);
+            }
+            if !closed {
+                return Err("Unmatched [, [^, [:, [., or [=".to_string());
+            }
+            let mut chars = name.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => Ok(self.fold(ch)),
+                _ => Err("Invalid collation character".to_string()),
+            }
+        } else if hi == '[' && self.peek() == Some('=') {
+            Err("Invalid range end".to_string())
+        } else {
+            Ok(self.fold(hi))
         }
     }
     fn parse_class(&mut self) -> Result<Node, String> {
@@ -360,6 +462,43 @@ impl Parser {
                 items.push(ClassItem::Posix(kind, class_neg));
                 continue;
             }
+            if c == '[' && matches!(self.peek(), Some('.') | Some('=')) {
+                let marker = self.next().unwrap();
+                let mut name = String::new();
+                let mut closed = false;
+                while let Some(x) = self.next() {
+                    if x == marker && self.peek() == Some(']') {
+                        self.next();
+                        closed = true;
+                        break;
+                    }
+                    name.push(x);
+                }
+                if !closed {
+                    return Err("Unmatched [, [^, [:, [., or [=".to_string());
+                }
+                let mut chars = name.chars();
+                let one = match (chars.next(), chars.next()) {
+                    (Some(ch), None) => self.fold(ch),
+                    _ => return Err("Invalid collation character".to_string()),
+                };
+                if marker == '=' {
+                    if self.peek() == Some('-') && self.at(1).is_some_and(|x| x != ']') {
+                        return Err("Invalid range end".to_string());
+                    }
+                    items.push(ClassItem::Equiv(one));
+                    continue;
+                }
+                // Single-character collating symbol: participates in ranges.
+                if self.peek() == Some('-') && self.at(1).is_some_and(|x| x != ']') {
+                    self.next();
+                    let hi = self.parse_range_end()?;
+                    items.push(ClassItem::Range(one, hi));
+                } else {
+                    items.push(ClassItem::Ch(one));
+                }
+                continue;
+            }
             let ch = if c == '\\' {
                 let e = self
                     .next()
@@ -399,16 +538,8 @@ impl Parser {
             };
             if self.peek() == Some('-') && self.at(1).is_some_and(|x| x != ']') {
                 self.next(); // '-'
-                let hi = self
-                    .next()
-                    .ok_or_else(|| "Unmatched [, [^, [:, [., or [=".to_string())?;
-                let hi = if hi == '\\' {
-                    self.next()
-                        .ok_or_else(|| "Trailing backslash".to_string())?
-                } else {
-                    hi
-                };
-                items.push(ClassItem::Range(self.fold(ch), self.fold(hi)));
+                let hi = self.parse_range_end()?;
+                items.push(ClassItem::Range(self.fold(ch), hi));
             } else {
                 items.push(ClassItem::Ch(self.fold(ch)));
             }
@@ -590,6 +721,7 @@ pub struct Regex {
     root: Node,
     ignore_case: bool,
     source: String,
+    group_count: usize,
 }
 
 impl Regex {
@@ -610,6 +742,8 @@ impl Regex {
             pos: 0,
             ignore_case,
             syntax,
+            group_count: 0,
+            defined: vec![false],
         };
         let root = p.parse_alt()?;
         if p.pos != p.chars.len() {
@@ -625,6 +759,7 @@ impl Regex {
             root,
             ignore_case,
             source: pattern.to_string(),
+            group_count: p.group_count,
         })
     }
 
@@ -635,8 +770,12 @@ impl Regex {
     /// Whole-string match (implicitly anchored at both ends like GNU find).
     pub fn is_match(&self, text: &str) -> bool {
         let chars: Vec<char> = text.chars().collect();
-        let ends = collect(&self.root, &chars, 0, self.ignore_case);
-        ends.contains(&chars.len())
+        let initial = State {
+            pos: 0,
+            caps: vec![None; self.group_count + 1],
+        };
+        let ends = collect(&self.root, &[initial], &chars, self.ignore_case);
+        ends.iter().any(|st| st.pos == chars.len())
     }
 }
 
@@ -648,77 +787,31 @@ fn fold(c: char, ignore_case: bool) -> char {
     }
 }
 
-/// Return every end position reachable after matching `node` starting at `pos`.
-fn collect(node: &Node, chars: &[char], pos: usize, ic: bool) -> Vec<usize> {
+#[derive(Clone, PartialEq, Eq)]
+struct State {
+    pos: usize,
+    caps: Vec<Option<(usize, usize)>>,
+}
+
+fn push_state(list: &mut Vec<State>, st: State) {
+    if !list.contains(&st) {
+        list.push(st);
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Return every match state reachable after matching `node` from `states`.
+fn collect(node: &Node, states: &[State], chars: &[char], ic: bool) -> Vec<State> {
     match node {
-        Node::Any => {
-            if pos < chars.len() {
-                vec![pos + 1]
-            } else {
-                vec![]
-            }
-        }
-        Node::Char(c) => {
-            if pos < chars.len() && fold(chars[pos], ic) == *c {
-                vec![pos + 1]
-            } else {
-                vec![]
-            }
-        }
-        Node::Class { neg, items } => {
-            if pos >= chars.len() {
-                return vec![];
-            }
-            let raw = chars[pos];
-            let ch = fold(raw, ic);
-            let mut hit = false;
-            for item in items {
-                let m = match item {
-                    ClassItem::Ch(c) => ch == *c,
-                    ClassItem::Range(lo, hi) => *lo <= ch && ch <= *hi,
-                    ClassItem::Digit(negated) => raw.is_ascii_digit() != *negated,
-                    ClassItem::Word(negated) => (raw.is_alphanumeric() || raw == '_') != *negated,
-                    ClassItem::Space(negated) => raw.is_whitespace() != *negated,
-                    ClassItem::Posix(kind, negated) => kind.matches(raw, ic) != *negated,
-                };
-                if m {
-                    hit = true;
-                    break;
-                }
-            }
-            if hit != *neg {
-                vec![pos + 1]
-            } else {
-                vec![]
-            }
-        }
-        Node::Start => {
-            if pos == 0 {
-                vec![pos]
-            } else {
-                vec![]
-            }
-        }
-        Node::End => {
-            if pos == chars.len() {
-                vec![pos]
-            } else {
-                vec![]
-            }
-        }
         Node::Seq(nodes) => {
-            let mut cur = vec![pos];
+            let mut cur = states.to_vec();
             for n in nodes {
-                let mut next = Vec::new();
-                for p in cur {
-                    for e in collect(n, chars, p, ic) {
-                        if !next.contains(&e) {
-                            next.push(e);
-                        }
-                    }
-                }
+                let next = collect(n, &cur, chars, ic);
                 if next.is_empty() {
-                    return vec![];
+                    return Vec::new();
                 }
                 cur = next;
             }
@@ -727,10 +820,8 @@ fn collect(node: &Node, chars: &[char], pos: usize, ic: bool) -> Vec<usize> {
         Node::Alt(branches) => {
             let mut out = Vec::new();
             for b in branches {
-                for e in collect(b, chars, pos, ic) {
-                    if !out.contains(&e) {
-                        out.push(e);
-                    }
+                for st in collect(b, states, chars, ic) {
+                    push_state(&mut out, st);
                 }
             }
             out
@@ -738,36 +829,169 @@ fn collect(node: &Node, chars: &[char], pos: usize, ic: bool) -> Vec<usize> {
         Node::Repeat { node, min, max } => {
             // Breadth-first expansion; bounded by string length for `max = None`.
             let mut results = Vec::new();
-            let mut frontier = vec![pos];
-            let mut count = 0usize;
-            if *min == 0 {
-                results.push(pos);
-            }
-            let hard_max = max.unwrap_or(chars.len() + 1);
-            while !frontier.is_empty() && count < hard_max {
-                let mut next = Vec::new();
-                for p in &frontier {
-                    for e in collect(node, chars, *p, ic) {
-                        if !next.contains(&e) {
-                            next.push(e);
+            for start in states {
+                let mut frontier = vec![start.clone()];
+                let mut count = 0usize;
+                if *min == 0 {
+                    push_state(&mut results, start.clone());
+                }
+                let hard_max = max.unwrap_or(chars.len() + 1);
+                while !frontier.is_empty() && count < hard_max {
+                    let next = collect(node, &frontier, chars, ic);
+                    count += 1;
+                    if count >= *min {
+                        for st in &next {
+                            push_state(&mut results, st.clone());
                         }
                     }
-                }
-                count += 1;
-                if count >= *min {
-                    for e in &next {
-                        if !results.contains(e) {
-                            results.push(*e);
-                        }
+                    if next == frontier {
+                        // Zero-width repeated match: stop to avoid infinite loops.
+                        break;
                     }
+                    frontier = next;
                 }
-                if next == frontier {
-                    // Zero-width repeated match: stop to avoid infinite loops.
-                    break;
-                }
-                frontier = next;
             }
             results
+        }
+        Node::Group { index, node } => {
+            let mut out = Vec::new();
+            for st in states {
+                let start_pos = st.pos;
+                for mut end in collect(node, std::slice::from_ref(st), chars, ic) {
+                    if end.caps.len() <= *index {
+                        end.caps.resize(index + 1, None);
+                    }
+                    end.caps[*index] = Some((start_pos, end.pos));
+                    push_state(&mut out, end);
+                }
+            }
+            out
+        }
+        Node::Any => {
+            let mut out = Vec::new();
+            for st in states {
+                if st.pos < chars.len() {
+                    let mut next = st.clone();
+                    next.pos += 1;
+                    push_state(&mut out, next);
+                }
+            }
+            out
+        }
+        Node::Char(c) => {
+            let mut out = Vec::new();
+            for st in states {
+                if st.pos < chars.len() && fold(chars[st.pos], ic) == *c {
+                    let mut next = st.clone();
+                    next.pos += 1;
+                    push_state(&mut out, next);
+                }
+            }
+            out
+        }
+        Node::Class { neg, items } => {
+            let mut out = Vec::new();
+            for st in states {
+                if st.pos >= chars.len() {
+                    continue;
+                }
+                let raw = chars[st.pos];
+                let ch = fold(raw, ic);
+                let mut hit = false;
+                for item in items {
+                    let m = match item {
+                        ClassItem::Ch(c) => ch == *c,
+                        ClassItem::Range(lo, hi) => *lo <= ch && ch <= *hi,
+                        ClassItem::Equiv(c) => ch == *c,
+                        ClassItem::Digit(negated) => raw.is_ascii_digit() != *negated,
+                        ClassItem::Word(negated) => is_word_char(raw) != *negated,
+                        ClassItem::Space(negated) => raw.is_whitespace() != *negated,
+                        ClassItem::Posix(kind, negated) => kind.matches(raw, ic) != *negated,
+                    };
+                    if m {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit != *neg {
+                    let mut next = st.clone();
+                    next.pos += 1;
+                    push_state(&mut out, next);
+                }
+            }
+            out
+        }
+        Node::Start => {
+            let mut out = Vec::new();
+            for st in states {
+                if st.pos == 0 {
+                    push_state(&mut out, st.clone());
+                }
+            }
+            out
+        }
+        Node::End => {
+            let mut out = Vec::new();
+            for st in states {
+                if st.pos == chars.len() {
+                    push_state(&mut out, st.clone());
+                }
+            }
+            out
+        }
+        Node::WordBoundary { negated } => {
+            let mut out = Vec::new();
+            for st in states {
+                let prev = st.pos > 0 && is_word_char(chars[st.pos - 1]);
+                let next = st.pos < chars.len() && is_word_char(chars[st.pos]);
+                let boundary = prev != next;
+                if boundary != *negated {
+                    push_state(&mut out, st.clone());
+                }
+            }
+            out
+        }
+        Node::WordStart => {
+            let mut out = Vec::new();
+            for st in states {
+                let prev = st.pos > 0 && is_word_char(chars[st.pos - 1]);
+                let next = st.pos < chars.len() && is_word_char(chars[st.pos]);
+                if !prev && next {
+                    push_state(&mut out, st.clone());
+                }
+            }
+            out
+        }
+        Node::WordEnd => {
+            let mut out = Vec::new();
+            for st in states {
+                let prev = st.pos > 0 && is_word_char(chars[st.pos - 1]);
+                let next = st.pos < chars.len() && is_word_char(chars[st.pos]);
+                if prev && !next {
+                    push_state(&mut out, st.clone());
+                }
+            }
+            out
+        }
+        Node::Backref(index) => {
+            let mut out = Vec::new();
+            for st in states {
+                let Some(Some((start, end))) = st.caps.get(*index).copied() else {
+                    continue;
+                };
+                let len = end.saturating_sub(start);
+                if st.pos + len > chars.len() {
+                    continue;
+                }
+                let matched =
+                    (0..len).all(|i| fold(chars[start + i], ic) == fold(chars[st.pos + i], ic));
+                if matched {
+                    let mut next = st.clone();
+                    next.pos += len;
+                    push_state(&mut out, next);
+                }
+            }
+            out
         }
     }
 }
@@ -902,5 +1126,102 @@ mod tests {
     fn case_insensitive() {
         let r = Regex::new("[a-z]+", true).unwrap();
         assert!(r.is_match("ABC"));
+    }
+
+    #[test]
+    fn backreferences_in_each_syntax() {
+        // Extended: bare groups + `\1`.
+        assert!(m(".*(.)\\1\\.txt", "./aa.txt"));
+        assert!(!m(".*(.)\\1\\.txt", "./ab.txt"));
+        assert!(m(".*(ab)\\1.*", "xxabab.txt"));
+        assert!(m("(a)\\1", "aa"));
+        assert!(!m("(a)\\1", "ab"));
+        // Basic and Emacs: escaped groups + `\1`.
+        assert!(ms(RegexSyntax::Basic, ".*\\(.\\)\\1\\.txt", "./aa.txt"));
+        assert!(!ms(RegexSyntax::Basic, ".*\\(.\\)\\1\\.txt", "./ab.txt"));
+        assert!(ms(RegexSyntax::Emacs, ".*\\(.\\)\\1\\.txt", "./aa.txt"));
+        assert!(!ms(RegexSyntax::Emacs, ".*\\(.\\)\\1\\.txt", "./ab.txt"));
+        // A repeated group captures its final iteration.
+        assert!(ms(RegexSyntax::Emacs, ".*\\(a\\)*\\1.*", "./abaabb"));
+        assert!(ms(RegexSyntax::Extended, "(a)*\\1", "aa"));
+        // Backreference matching follows case folding under -iregex.
+        let r = Regex::new("(a)\\1", true).unwrap();
+        assert!(r.is_match("aA"));
+
+        // Invalid references mirror GNU's compile-time errors.
+        for (pat, syntax) in [
+            ("(a)\\1", RegexSyntax::Emacs),
+            ("(a)\\1", RegexSyntax::Basic),
+            ("\\(a\\)\\1", RegexSyntax::Extended),
+            ("\\1(a)", RegexSyntax::Extended),
+            ("(a)\\2", RegexSyntax::Extended),
+            ("(a)|\\1", RegexSyntax::Extended),
+            (".*\\(a\\)\\|\\1.*", RegexSyntax::Emacs),
+        ] {
+            let err = Regex::new_with_syntax(pat, false, syntax).unwrap_err();
+            assert_eq!(err, "Invalid back reference", "pattern {pat}");
+        }
+    }
+
+    #[test]
+    fn word_boundaries_and_edges() {
+        for syntax in [
+            RegexSyntax::Emacs,
+            RegexSyntax::Basic,
+            RegexSyntax::Extended,
+        ] {
+            assert!(ms(syntax, ".*\\bfoo\\b.*", "./foo"));
+            assert!(ms(syntax, ".*\\bfoo\\b.*", "./foo-bar"));
+            assert!(!ms(syntax, ".*\\bfoo\\b.*", "./foo_bar"));
+            assert!(!ms(syntax, ".*\\bfoo\\b.*", "./afoo"));
+            assert!(ms(syntax, ".*\\Bfoo.*", "./afoo"));
+            assert!(!ms(syntax, ".*\\Bfoo.*", "./foo"));
+            assert!(ms(syntax, ".*\\<foo.*", "./foo_bar"));
+            assert!(ms(syntax, ".*\\<foo.*", "./foobar"));
+            assert!(!ms(syntax, ".*\\<foo.*", "./afoo"));
+            assert!(ms(syntax, ".*foo\\>.*", "./afoo"));
+            assert!(ms(syntax, ".*foo\\>.*", "./foo-bar"));
+            assert!(!ms(syntax, ".*foo\\>.*", "./foobar"));
+        }
+        // `_` is a word character, so `foo_bar` has no boundary after `foo`.
+        assert!(!m("\\bfoo\\b_bar", "foo_bar"));
+        assert!(m(".*\\Bfoo\\b", "afoo"));
+        // At string edges, `\B` matches the empty string and `\b` does not.
+        assert!(!m("\\b", ""));
+        assert!(m("\\B", ""));
+    }
+
+    #[test]
+    fn collating_symbols_and_equivalence_classes() {
+        for syntax in [
+            RegexSyntax::Emacs,
+            RegexSyntax::Basic,
+            RegexSyntax::Extended,
+        ] {
+            assert!(ms(syntax, ".*[[.a.]]\\.txt", "./a.txt"));
+            assert!(!ms(syntax, ".*[[.a.]]\\.txt", "./b.txt"));
+            assert!(ms(syntax, ".*[[=a=]]\\.txt", "./a.txt"));
+            assert!(!ms(syntax, ".*[[=a=]]\\.txt", "./b.txt"));
+            assert!(ms(syntax, ".*[[.a.]-[.c.]]\\.txt", "./b.txt"));
+            assert!(!ms(syntax, ".*[[.a.]-[.c.]]\\.txt", "./d.txt"));
+        }
+        for (pat, err_msg) in [
+            ("[[.ch.]]", "Invalid collation character"),
+            ("[[.ab.]]", "Invalid collation character"),
+            ("[[=ab=]]", "Invalid collation character"),
+            ("[[..]]", "Invalid collation character"),
+            ("[[==]]", "Invalid collation character"),
+            ("[[=a=]-[=b=]]", "Invalid range end"),
+            ("[[=a=]-z]", "Invalid range end"),
+        ] {
+            let err = Regex::new(pat, false).unwrap_err();
+            assert_eq!(err, err_msg, "pattern {pat}");
+        }
+        // Collating symbols work in ranges with ordinary endpoints too.
+        assert!(m("[[.a.]-c]", "b"));
+        assert!(m("[a-[.c.]]", "b"));
+        // Equivalence classes honour -iregex folding.
+        let r = Regex::new("[[=a=]]", true).unwrap();
+        assert!(r.is_match("A"));
     }
 }

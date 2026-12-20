@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion
-- 36 unit tests + 34–49 end-to-end CLI tests + a differential test script against GNU findutils (190–197 cases)
+- 39 unit tests + 35–50 end-to-end CLI tests + a differential test script against GNU findutils (210–217 cases)
 
 ## Prebuilt binaries
 
@@ -170,8 +170,8 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 36 unit tests + CLI tests: 34 on Windows, 46 on macOS, 49 on Linux
-bash scripts/compare-gnu.sh   # differential test against GNU findutils (190 cases, 197 when GNU reports birth time)
+cargo test              # 39 unit tests + CLI tests: 35 on Windows, 47 on macOS, 50 on Linux
+bash scripts/compare-gnu.sh   # differential test against GNU findutils (210 cases, 217 when GNU reports birth time)
 cargo test --target x86_64-unknown-linux-musl   # static-musl build is also exercised in CI
 ```
 
@@ -179,7 +179,7 @@ The differential script builds a fixture tree, runs the same command lines throu
 
 ## Limitations / Differences from GNU findutils
 
-- `-regex` / `-iregex` use the built-in regex engine. It matches GNU's default Emacs syntax (`+ ? *` bare operators; `\(...\)`, `\|` escaped grouping/alternation; braces are literal, as in GNU findutils) and maps all GNU `-regextype` names to Emacs, Basic or Extended syntax, including bracket ranges, POSIX classes (`[[:digit:]]`, `[[:^alpha:]]`), Extended `{m,n}` / Basic `\{m,n\}` interval quantifiers, and `\d \w \s` escapes. Not implemented: backreferences (`\1`), word-boundary assertions (`\b`/`\B`), collating/equivalence classes (`[.x.]`, `[=x=]`), and locale-dependent POSIX classes (classes use the C locale ASCII set). Version 0.1.4 and earlier treated `-regex` as extended syntax by default; 0.1.5 follows GNU's Emacs default, so use `-regextype posix-extended` for bare `(...)`/`(...|...)`/`{m,n}` patterns.
+- `-regex` / `-iregex` use the built-in regex engine. It matches GNU's default Emacs syntax (`+ ? *` bare operators; `\(...\)`, `\|` escaped grouping/alternation; braces are literal, as in GNU findutils) and maps all GNU `-regextype` names to Emacs, Basic or Extended syntax. Supported across those syntax families: bracket ranges, POSIX classes (`[[:digit:]]`, `[[:^alpha:]]`), Extended `{m,n}` / Basic `\{m,n\}` interval quantifiers, `\d \w \s` escapes, backreferences `\1`–`\9` (undefined, forward, or cross-alternation-branch references fail compilation with GNU's `Invalid back reference`), word-boundary assertions (`\b`, `\B`, `\<`, `\>`), and single-character collating symbols / equivalence classes (`[[.x.]]`, `[[=x=]]`, collating ranges such as `[[.a.]-[.z.]]`; multi-character names fail with `Invalid collation character` and equivalence classes cannot be range endpoints, matching GNU in the C locale). Remaining gap: locale-dependent POSIX classes and multi-character collating elements outside the C locale (classes use the C locale ASCII set). Version 0.1.4 and earlier treated `-regex` as extended syntax by default; 0.1.5 follows GNU's Emacs default, so use `-regextype posix-extended` for bare `(...)`/`(...|...)`/`{m,n}` patterns.
 - `-user NAME` / `-group NAME` and `-nouser` / `-nogroup` read `/etc/passwd` and `/etc/group` directly (no NSS/LDAP/OpenDirectory lookup) in this zero-dependency build, so accounts that exist only in a directory service are not resolved; on non-Unix platforms they never match.
 - `-perm` on Windows approximates mode bits from the read-only flag (files `444`/`666`, directories `777`).
 - `-printf` time directives (`%a %c %t %T* %A* %C* %B*`) always use English C-locale names and formats; GNU findutils 4.9.x formats `%Tx`/`%TX`/`%Tc` with the active locale's `strftime` data instead.
