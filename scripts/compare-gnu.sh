@@ -172,6 +172,24 @@ compare "daystart mtime 0"                 "$T" -daystart -mtime 0
 compare "newerXY mtime date"              "$T" -newermt '2020-06-01'
 compare "newerXY future date"             "$T" -newermt '2030-01-01'
 compare "newerXY epoch"                   "$T" -newermt '@1600000000'
+compare "newerXY compact date"            "$T" -newermt '20200102' -printf '%f\n'
+compare "newerXY slash date"              "$T" -newermt '01/02/2020' -printf '%f\n'
+compare "newerXY month name"              "$T" -newermt 'Jan 2 2020 03:04:05' -printf '%f\n'
+compare "newerXY day month"               "$T" -newermt '2 Jan 2020 03:04:05' -printf '%f\n'
+compare "newerXY month comma"             "$T" -newermt 'January 2, 2020 03:04:05' -printf '%f\n'
+compare "newerXY day-month-year"          "$T" -newermt '02-Jan-2020 03:04:05' -printf '%f\n'
+compare "newerXY ampm"                    "$T" -newermt '2020-01-02 3:04:05pm' -printf '%f\n'
+compare "newerXY timezone name"           "$T" -newermt '2020-01-02 03:04:05 UTC' -printf '%f\n'
+compare "newerXY timezone offset"         "$T" -newermt '2020-01-02 03:04:05 +0800' -printf '%f\n'
+compare "newerXY today"                   "$T" -newermt 'today' -type f -printf '%f\n'
+compare "newerXY yesterday"               "$T" -newermt 'yesterday' -type f -printf '%f\n'
+compare "newerXY yesterday time"          "$T" -newermt 'yesterday 12:00' -type f -printf '%f\n'
+compare "newerXY relative ago"            "$T" -newermt '2 days ago' -type f -printf '%f\n'
+compare "newerXY relative future"         "$T" -newermt '2 days' -type f -printf '%f\n'
+compare "newerXY weekday"                 "$T" -newermt 'Monday' -type f -printf '%f\n'
+compare "newerXY next weekday"            "$T" -newermt 'next Monday' -type f -printf '%f\n'
+compare "newerXY last weekday time"       "$T" -newermt 'last Monday 08:00' -type f -printf '%f\n'
+compare "newerXY invalid calendar"        "$T" -newermt '2020-02-30' -type f -printf '%f\n'
 compare "neweram ref"                     "$T" -neweram "$T/new_b.dat"
 compare "newerct date"                    "$T" -newerct '2020-06-01 00:00:00'
 compare "perm symbolic exact"             "$T" -name a.txt -perm u=rw,g=r,o=r
@@ -316,7 +334,29 @@ compare_xargs "-d NUL silent truncation"    "a\0b:c\n" -d : -n1 printf '<%s>\n'
 compare_xargs "unmatched quote partial exec" "a \"b\n" printf '[%s]\n'
 compare_xargs "-I unmatched partial exec"   "good\nbad \"q\n" -I{} printf '[%s]\n' {}
 compare_xargs "-E STOP ignores malformed tail" "one\nSTOP\na \"b\n" -E STOP printf '<%s>\n'
+# Compare stdout, stderr and exit code under an identical minimal environment
+# (needed for --show-limits/ARG_MAX numbers and -t trace quoting).
+compare_xargs_full() {
+  local desc="$1"; local input="$2"; shift 2
+  printf '%b' "$input" | env -i LC_ALL=C PATH="$OLD_PATH" "$GNU_XARGS" "$@" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
+  printf '%b' "$input" | env -i LC_ALL=C PATH="$OLD_PATH" "$RF_XARGS" "$@" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
+  if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
+     && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
+     && [ "$g" = "$r" ]; then
+    PASS=$((PASS+1))
+    echo "PASS: xargs $desc"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: xargs $desc (gnu exit=$g, rust exit=$r)"
+    diff -u "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" | head -20
+    diff -u "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" | head -20
+  fi
+}
+
 compare_xargs "-E ignored with -0"          "a\0STOP\0b\0" -0 -E STOP printf '<%s>\n'
+compare_xargs_full "--show-limits stderr"   "a\n" --show-limits echo
+compare_xargs_full "-s clamp warning"       "a\n" -s 999999999 echo
+compare_xargs_full "-t shell escape trace"  "a b\0a\tb\0plain\0a'b\0" -0 -t -n 1 printf '[%s]\n'
 
 # -o (--open-tty) needs a controlling terminal; exercise it under `script`
 # when available (util-linux, Linux CI).
@@ -329,6 +369,15 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ] && command -v script >/dev/null 2>&1;
   else
     FAIL=$((FAIL+1))
     echo "FAIL: xargs -o tty (gnu='$tty_out_gnu', rust='$tty_out_rf')"
+  fi
+  prompt_out_gnu="$(printf 'y\ny\n' | script -qec "printf 'a\nb\n' | '$GNU_XARGS' -p -n1 echo" /dev/null 2>/dev/null | tr -d '\r')"
+  prompt_out_rf="$(printf 'y\ny\n' | script -qec "printf 'a\nb\n' | '$RF_XARGS' -p -n1 echo" /dev/null 2>/dev/null | tr -d '\r')"
+  if [ "$prompt_out_gnu" = "$prompt_out_rf" ] && printf '%s' "$prompt_out_rf" | grep -Fq 'echo a?...'; then
+    PASS=$((PASS+1))
+    echo "PASS: xargs -p prompt and line draining match GNU"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: xargs -p prompt (gnu='$prompt_out_gnu', rust='$prompt_out_rf')"
   fi
 fi
 

@@ -712,6 +712,73 @@ fn xargs_size_limit() {
 }
 
 #[test]
+fn xargs_show_limits_writes_stderr_and_still_runs() {
+    let mut args = s(&["--show-limits"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    for needle in [
+        "Your environment variables take up",
+        "bytes\nPOSIX upper limit on argument length (this system):",
+        "POSIX smallest allowable upper limit on argument length (all systems): 4096",
+        "Maximum length of command we could actually use:",
+        "Size of command buffer we are actually using:",
+        "Maximum parallelism (--max-procs must be no greater): 2147483647",
+    ] {
+        assert!(err.contains(needle), "missing {needle:?} in stderr={err}");
+    }
+    let buf_line = err
+        .lines()
+        .find(|l| l.starts_with("Size of command buffer we are actually using: "))
+        .unwrap();
+    let buf: usize = buf_line.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(buf >= 4096, "buffer={buf}");
+    assert!(o.stdout.starts_with(b"a"));
+}
+
+#[test]
+fn xargs_oversized_s_limit_clamps_with_warning() {
+    let mut args = s(&["-s", "999999999"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("xargs: value 999999999 for -s option should be <= "),
+        "stderr={err}"
+    );
+}
+
+#[test]
+fn xargs_trace_quotes_like_gnulib_shell_escape() {
+    let mut args = s(&["-0", "-t", "-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b\0a'b\0plain\0");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 3, "stderr={err}");
+    assert!(lines[0].ends_with(" 'a b'"), "stderr={err}");
+    assert!(lines[1].ends_with(" \"a'b\""), "stderr={err}");
+    assert!(lines[2].ends_with(" plain"), "stderr={err}");
+}
+
+#[test]
 fn xargs_help_and_version() {
     let o = run_xargs(&s(&["--help"]), b"");
     assert!(o.status.success());

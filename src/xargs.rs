@@ -13,6 +13,79 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 
 const DEFAULT_MAX_CHARS: usize = 131_072;
+const POSIX_ARG_MAX_MIN: usize = 4096;
+const POSIX_ARG_MAX_HEADROOM: usize = 2048;
+const MAX_PROC_MAX: usize = 2_147_483_647;
+
+#[cfg(unix)]
+extern "C" {
+    fn sysconf(name: i32) -> i64;
+}
+
+fn system_arg_max() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        // _SC_ARG_MAX is 0 on Linux and 1 on macOS/BSD.
+        #[cfg(target_os = "linux")]
+        const SC_ARG_MAX: i32 = 0;
+        #[cfg(not(target_os = "linux"))]
+        const SC_ARG_MAX: i32 = 1;
+        let v = unsafe { sysconf(SC_ARG_MAX) };
+        if v > 0 {
+            return Some(v as usize);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn os_str_bytes_len(s: &std::ffi::OsStr) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+    s.as_bytes().len()
+}
+
+#[cfg(not(unix))]
+fn os_str_bytes_len(s: &std::ffi::OsStr) -> usize {
+    s.to_string_lossy().len()
+}
+
+/// GNU's `bc_size_of_environment`: sum of each `NAME=VALUE\0` entry.
+fn environment_size() -> usize {
+    std::env::vars_os()
+        .map(|(k, v)| os_str_bytes_len(&k) + 1 + os_str_bytes_len(&v) + 1)
+        .sum()
+}
+
+struct ExecLimits {
+    env_size: usize,
+    posix_arg_size_max: usize,
+    posix_arg_size_min: usize,
+}
+
+fn compute_exec_limits() -> Option<ExecLimits> {
+    // GNU falls back to a large buffer when sysconf has no answer; keep the
+    // same fallback on platforms without sysconf (e.g. native Windows).
+    let arg_max = system_arg_max().unwrap_or(2_097_152);
+    let env_size = environment_size();
+    if env_size > arg_max || env_size.saturating_add(POSIX_ARG_MAX_HEADROOM) >= arg_max {
+        return None;
+    }
+    Some(ExecLimits {
+        env_size,
+        posix_arg_size_max: arg_max - env_size - POSIX_ARG_MAX_HEADROOM,
+        posix_arg_size_min: POSIX_ARG_MAX_MIN,
+    })
+}
+
+fn sensible_arg_max(posix_arg_size_max: usize) -> usize {
+    if DEFAULT_MAX_CHARS > posix_arg_size_max {
+        posix_arg_size_max
+    } else if DEFAULT_MAX_CHARS < POSIX_ARG_MAX_MIN {
+        POSIX_ARG_MAX_MIN
+    } else {
+        DEFAULT_MAX_CHARS
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct XargsOptions {
@@ -828,15 +901,97 @@ pub fn build_batches(
     Ok(batches)
 }
 
-fn quote_for_trace(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./=:+@%,".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+fn ansi_c_escape_byte(b: u8) -> String {
+    match b {
+        0x07 => "\\a".to_string(),
+        0x08 => "\\b".to_string(),
+        0x09 => "\\t".to_string(),
+        0x0a => "\\n".to_string(),
+        0x0b => "\\v".to_string(),
+        0x0c => "\\f".to_string(),
+        0x0d => "\\r".to_string(),
+        _ => format!("\\{b:03o}"),
     }
+}
+
+/// Quote an argument the way GNU xargs does for `-t`/`-p` (gnulib
+/// `shell_escape_quoting_style`).
+fn quote_for_trace(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    if s.chars().any(|c| c.is_control()) {
+        let mut out = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_control() {
+                if out.is_empty() {
+                    out.push_str("''");
+                }
+                out.push_str("$'");
+                while let Some(&c) = chars.peek() {
+                    if !c.is_control() {
+                        break;
+                    }
+                    chars.next();
+                    let mut buf = [0u8; 4];
+                    for b in c.encode_utf8(&mut buf).bytes() {
+                        out.push_str(&ansi_c_escape_byte(b));
+                    }
+                }
+                out.push('\'');
+            } else {
+                out.push('\'');
+                while let Some(&c) = chars.peek() {
+                    if c.is_control() {
+                        break;
+                    }
+                    chars.next();
+                    if c == '\'' {
+                        out.push_str("'\\''");
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out.push('\'');
+            }
+        }
+        return out;
+    }
+    let unquoted_safe = |c: char, first: bool| -> bool {
+        if c.is_ascii_alphanumeric() {
+            return true;
+        }
+        if !c.is_ascii() {
+            return !c.is_control();
+        }
+        if matches!(c, '~' | '#') {
+            return !first;
+        }
+        matches!(
+            c,
+            '%' | '+' | ',' | '-' | '.' | '/' | ':' | '@' | '_' | '{' | '}' | ']'
+        )
+    };
+    if s.chars().enumerate().all(|(i, c)| unquoted_safe(c, i == 0)) {
+        return s.to_string();
+    }
+    if s.contains('\'')
+        && s.chars()
+            .all(|c| !matches!(c, '"' | '$' | '`' | '\\' | '!'))
+    {
+        return format!("\"{s}\"");
+    }
+    let mut out = String::from("'");
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn normalize_exit(code: i32) -> i32 {
@@ -878,7 +1033,7 @@ fn confirm_interactive(args: &[String]) -> bool {
         Err(_) => return false,
     };
     let prompt = format!(
-        "{} ?...",
+        "{}?...",
         args.iter()
             .map(|a| quote_for_trace(a))
             .collect::<Vec<_>>()
@@ -888,22 +1043,33 @@ fn confirm_interactive(args: &[String]) -> bool {
     let _ = io::stderr().flush();
     let mut b = [0u8; 1];
     match tty.read(&mut b) {
-        Ok(1) => matches!(b[0], b'y' | b'Y'),
+        Ok(1) => {
+            // Drain up to the end of the answer line, like GNU xargs, so
+            // subsequent prompts don't read the leftover newline.
+            let mut extra = [0u8; 1];
+            while let Ok(1) = tty.read(&mut extra) {
+                if extra[0] == b'\n' {
+                    break;
+                }
+            }
+            matches!(b[0], b'y' | b'Y')
+        }
         _ => false,
     }
 }
 
 fn run_one(args: &[String], opts: &XargsOptions, slot: usize) -> i32 {
-    if opts.verbose {
+    if opts.interactive {
+        if !confirm_interactive(args) {
+            return 0;
+        }
+    } else if opts.verbose {
         let line = args
             .iter()
             .map(|a| quote_for_trace(a))
             .collect::<Vec<_>>()
             .join(" ");
         let _ = writeln!(io::stderr(), "{line}");
-    }
-    if opts.interactive && !confirm_interactive(args) {
-        return 0;
     }
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..]);
@@ -1036,7 +1202,7 @@ fn execute_batches(batches: Vec<Vec<String>>, opts: &XargsOptions) -> i32 {
 
 /// Entry point for the `xargs` binary. Returns the process exit code.
 pub fn run(args: Vec<String>) -> i32 {
-    let (opts, cmd) = match parse_args(&args) {
+    let (mut opts, cmd) = match parse_args(&args) {
         Ok(v) => v,
         Err(e) => {
             let _ = writeln!(io::stderr(), "xargs: {e}");
@@ -1052,6 +1218,25 @@ pub fn run(args: Vec<String>) -> i32 {
         println!("xargs (rust-findutils) {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
+    let limits = match compute_exec_limits() {
+        Some(l) => l,
+        None => {
+            let _ = writeln!(io::stderr(), "xargs: environment is too large for exec");
+            return 1;
+        }
+    };
+    if opts.max_chars == DEFAULT_MAX_CHARS {
+        opts.max_chars = sensible_arg_max(limits.posix_arg_size_max);
+    }
+    if opts.max_chars > limits.posix_arg_size_max {
+        let _ = writeln!(
+            io::stderr(),
+            "xargs: value {} for -s option should be <= {}",
+            opts.max_chars,
+            limits.posix_arg_size_max
+        );
+        opts.max_chars = limits.posix_arg_size_max;
+    }
     if opts.eof_str.is_some() && (opts.null || opts.delimiter.is_some()) {
         let _ = writeln!(
             io::stderr(),
@@ -1059,9 +1244,35 @@ pub fn run(args: Vec<String>) -> i32 {
         );
     }
     if opts.show_limits {
-        println!("Your environment variables suggest an upper system limit of -s about {DEFAULT_MAX_CHARS}.");
-        println!("The -s option is currently set to {}.", opts.max_chars);
-        return 0;
+        let _ = writeln!(
+            io::stderr(),
+            "Your environment variables take up {} bytes",
+            limits.env_size
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "POSIX upper limit on argument length (this system): {}",
+            limits.posix_arg_size_max
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "POSIX smallest allowable upper limit on argument length (all systems): {}",
+            limits.posix_arg_size_min
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "Maximum length of command we could actually use: {}",
+            limits.posix_arg_size_max.saturating_sub(limits.env_size)
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "Size of command buffer we are actually using: {}",
+            opts.max_chars
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "Maximum parallelism (--max-procs must be no greater): {MAX_PROC_MAX}"
+        );
     }
     let base_args: Vec<String> = if cmd.is_empty() {
         vec!["echo".to_string()]
@@ -1426,5 +1637,50 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(toks("one\nSTOP\na \"b\n", &o), vec!["one"]);
+    }
+
+    #[test]
+    fn trace_quoting_matches_gnu_shell_escape() {
+        assert_eq!(quote_for_trace(""), "''");
+        assert_eq!(quote_for_trace("abc"), "abc");
+        assert_eq!(quote_for_trace("a b"), "'a b'");
+        assert_eq!(quote_for_trace("a'b"), "\"a'b\"");
+        assert_eq!(quote_for_trace("a\"b"), "'a\"b'");
+        assert_eq!(quote_for_trace("a$b"), "'a$b'");
+        assert_eq!(quote_for_trace("a\\b"), "'a\\b'");
+        assert_eq!(quote_for_trace("a!b"), "'a!b'");
+        assert_eq!(quote_for_trace("a=1"), "'a=1'");
+        assert_eq!(quote_for_trace("~x"), "'~x'");
+        assert_eq!(quote_for_trace("a~b"), "a~b");
+        assert_eq!(quote_for_trace("#x"), "'#x'");
+        assert_eq!(quote_for_trace("a#b"), "a#b");
+        assert_eq!(quote_for_trace("a%+,-./:@_{}]"), "a%+,-./:@_{}]");
+        assert_eq!(quote_for_trace("a\tb"), "'a'$'\\t''b'");
+        assert_eq!(quote_for_trace("a\nb"), "'a'$'\\n''b'");
+        assert_eq!(quote_for_trace("a\x01b"), "'a'$'\\001''b'");
+        assert_eq!(quote_for_trace("\ta"), "''$'\\t''a'");
+        assert_eq!(quote_for_trace("a'\"b"), "'a'\\''\"b'");
+        assert_eq!(quote_for_trace("ümlaut"), "ümlaut");
+        assert_eq!(quote_for_trace("café x"), "'café x'");
+        assert_eq!(quote_for_trace("café\tx"), "'café'$'\\t''x'");
+    }
+
+    #[test]
+    fn exec_limits_are_consistent() {
+        let Some(lim) = compute_exec_limits() else {
+            return;
+        };
+        let arg_max = system_arg_max().unwrap_or(2_097_152);
+        assert_eq!(
+            lim.posix_arg_size_max + lim.env_size + POSIX_ARG_MAX_HEADROOM,
+            arg_max
+        );
+        assert_eq!(lim.posix_arg_size_min, 4096);
+        assert!(lim.posix_arg_size_max >= lim.posix_arg_size_min);
+        let buf = sensible_arg_max(lim.posix_arg_size_max);
+        assert!(buf >= lim.posix_arg_size_min);
+        assert!(buf <= lim.posix_arg_size_max.max(lim.posix_arg_size_min));
+        assert_eq!(sensible_arg_max(1_000_000), DEFAULT_MAX_CHARS);
+        assert_eq!(sensible_arg_max(100_000), 100_000);
     }
 }

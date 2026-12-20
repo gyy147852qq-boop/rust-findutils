@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion
-- 33 unit tests + 31–46 end-to-end CLI tests + a differential test script against GNU findutils (168–175 cases)
+- 36 unit tests + 34–49 end-to-end CLI tests + a differential test script against GNU findutils (190–197 cases)
 
 ## Prebuilt binaries
 
@@ -73,7 +73,7 @@ find [-H] [-L] [-P] [-D debugopts] [-Olevel] [path...] [expression]
 | `-mmin N` / `-amin` / `-cmin` | Same, in minutes; fractional values supported |
 | `-used N` | Access time relative to status-change time in 24h periods (`+N`, `-N`, `N`, fractional allowed); never matches when atime is older than ctime |
 | `-newer FILE` / `-anewer` / `-cnewer` | Modification / access / change time newer than `FILE`'s modification time (sub-second precision) |
-| `-newerXY REF` | `X` is the timestamp compared (`a` access, `B` birth/creation, `c` change, `m` modify); `Y` is `a`/`B`/`c`/`m` (reference file timestamp) or `t` (parse `REF` as a date/time instead of a file). Supported date forms: `YYYY-MM-DD[( \|T)HH:MM[:SS[.frac]]][Z±HH[:MM]]`, `HH:MM[:SS]`, `@EPOCH[.frac]`, `now`/`today`/`yesterday`/`tomorrow`, `N seconds\|minutes\|hours\|days\|weeks\|months\|years ago` (see Limitations) |
+| `-newerXY REF` | `X` is the timestamp compared (`a` access, `B` birth/creation, `c` change, `m` modify); `Y` is `a`/`B`/`c`/`m` (reference file timestamp) or `t` (parse `REF` as a date/time instead of a file). Supported date forms include ISO `YYYY-MM-DD`, `YYYY/MM/DD`, US `MM/DD/YYYY`, compact `YYYYMMDD`, month names (`Jan 2 2020`, `2 Jan 2020`, `January 2, 2020`, `02-Jan-2020`), optional times with `am`/`pm` and fractional seconds, timezone names/offsets, `@EPOCH[.frac]`, time-only `HH:MM[:SS]`, and GNU-style relative times (`now`/`today`/`yesterday`/`tomorrow`, optional time or shifts, `N units [ago]`, `next`/`last <unit\|weekday>`, weekday names with optional times); see Limitations |
 | `-uid N` / `-gid N` | Numeric owner / group id with comparison prefixes |
 | `-user NAME` / `-group NAME` | Match owner / group by name (from `/etc/passwd` / `/etc/group`) or numeric id; unknown names are an error |
 | `-nouser` / `-nogroup` | True when the file's uid / gid has no entry in `/etc/passwd` / `/etc/group` |
@@ -131,9 +131,10 @@ xargs [OPTION]... COMMAND [INITIAL-ARGS]...
 | `-s N`, `--max-chars=N` | Limit the command line to `N` characters (default 128 KiB) |
 | `-x`, `--exit` | Exit with an error if the `-s` limit would be exceeded |
 | `-t`, `--verbose` | Print each command to stderr before running it |
-| `--show-limits`, `--help`, `--version` | Informational output |
+| `--show-limits` | Print environment size, POSIX `ARG_MAX` bounds, buffer size and maximum parallelism to stderr, then continue running normally |
+| `--help`, `--version` | Informational output |
 
-Default command is `echo`. Input tokenization follows GNU xargs: whitespace-separated, with single/double quotes and backslash escapes (backslashes inside quotes are literal; a trailing backslash at EOF is dropped; an escaped newline is kept inside the argument; CR is an ordinary character). NUL bytes in default/replace mode trigger a one-time warning and truncate the affected item; `-d` truncates items at embedded NULs silently. An unmatched quote is an error after already-completed arguments have been executed. Short options may be clustered (`-0rt`, `-rn2`, `-I{}`). `-I`/`-i`, `-n` and `-L` are mutually exclusive: the last one given wins and a warning is printed to stderr; both `-I` and `-L` imply `-x` (oversized argument lines are an error).
+Default command is `echo`. Input tokenization follows GNU xargs: whitespace-separated, with single/double quotes and backslash escapes (backslashes inside quotes are literal; a trailing backslash at EOF is dropped; an escaped newline is kept inside the argument; CR is an ordinary character). NUL bytes in default/replace mode trigger a one-time warning and truncate the affected item; `-d` truncates items at embedded NULs silently. An unmatched quote is an error after already-completed arguments have been executed. Short options may be clustered (`-0rt`, `-rn2`, `-I{}`). `-I`/`-i`, `-n` and `-L` are mutually exclusive: the last one given wins and a warning is printed to stderr; both `-I` and `-L` imply `-x` (oversized argument lines are an error). `-s` is checked against the environment-adjusted `ARG_MAX` limit: values above the POSIX maximum are clamped with a warning (`value ... for -s option should be <= ...`) and execution continues; `-t`/`-p` echo commands using GNU's shell-escape quoting (single/double quotes, `$'...'` escapes for control characters, and `?`-prompts for `-p`). If environment variables alone exhaust `ARG_MAX`, xargs reports `environment is too large for exec` and exits 1.
 
 ### Exit status
 
@@ -169,8 +170,8 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 33 unit tests + CLI tests: 31 on Windows, 43 on macOS, 46 on Linux
-bash scripts/compare-gnu.sh   # differential test against GNU findutils (168 cases, 175 when GNU reports birth time)
+cargo test              # 36 unit tests + CLI tests: 34 on Windows, 46 on macOS, 49 on Linux
+bash scripts/compare-gnu.sh   # differential test against GNU findutils (190 cases, 197 when GNU reports birth time)
 cargo test --target x86_64-unknown-linux-musl   # static-musl build is also exercised in CI
 ```
 
@@ -182,14 +183,14 @@ The differential script builds a fixture tree, runs the same command lines throu
 - `-user NAME` / `-group NAME` and `-nouser` / `-nogroup` read `/etc/passwd` and `/etc/group` directly (no NSS/LDAP/OpenDirectory lookup) in this zero-dependency build, so accounts that exist only in a directory service are not resolved; on non-Unix platforms they never match.
 - `-perm` on Windows approximates mode bits from the read-only flag (files `444`/`666`, directories `777`).
 - `-printf` time directives (`%a %c %t %T* %A* %C* %B*`) always use English C-locale names and formats; GNU findutils 4.9.x formats `%Tx`/`%TX`/`%Tc` with the active locale's `strftime` data instead.
-- `-newerXY` with `Y=t` implements the common date forms listed above rather than GNU's full `parse_datetime` grammar (no free-form month names, ambiguous `MM/DD/YYYY` strings, or timezone abbreviations); unparseable dates are an error, as with GNU find.
+- `-newerXY` with `Y=t` implements the common GNU `parse_datetime` forms listed above (`YYYY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY`, `YYYYMMDD`, month names, `am`/`pm`, timezone abbreviations/offsets, relative days/units, `next`/`last`, weekdays) rather than the full grammar; not supported: `noon`/`midnight` keywords, explicit date-only numeric offsets (`2020-01-02 +0800`), 2-digit years, locale-specific month/day names, and non-Gregorian calendars. Unparseable dates are an error, as with GNU find.
 - `-fstype` resolves the filesystem type on Linux via `/proc/self/mountinfo` (by device major:minor); other platforms, and devices not listed there, report `unknown` in `%F`; `-fstype` never matches an undetermined filesystem (even the literal `unknown`), matching GNU find.
 - `-printf` supports the directives listed above; GNU's other floating-point/scientific conversions and `%Z` are not implemented. Width/precision/flags follow C `printf` semantics for integer, string and `%S` directives.
 - `-ls` prints a GNU-sized `ls -dils` line with owner/group names and local timestamps (via `localtime_r` on Unix and the Win32 timezone API on Windows); block counts on Unix come from `st_blocks` (`%b` = 512-byte blocks, `%k` = 1K blocks), and fall back to size-rounded-up blocks on non-Unix platforms.
 - On Unix, `-print`, `-print0`, `-printf`, `-ls`, `-fprint*`, `-exec*` and `-delete` operate on raw path bytes, so non-UTF-8 file names survive round trips; pattern matching (`-name`, `-path`, `-regex`, ...) and ordering still use a lossy UTF-8 view, and non-UTF-8 *command-line arguments* (starting points, patterns) are converted lossily at startup.
 - `-ok`/`-okdir`/`-p` read confirmation from the terminal (`/dev/tty` / `CONIN$`), falling back to "no" when unavailable.
 - `-O` optimization levels and `-D` debug options are accepted and ignored.
-- xargs `-s` accounting is a byte-count approximation of GNU's `execvp` `ARG_MAX` accounting; it is deterministic but may split batches slightly differently.
+- xargs `-s` accounting is a byte-count approximation of GNU's `execvp` `ARG_MAX` accounting; `--show-limits` and `-s` clamping use the system `ARG_MAX` minus the environment size and 2048-byte headroom (matching GNU 4.9), but batches may still be split slightly differently than GNU's exact `execvp` accounting.
 - xargs `-o` opens `/dev/tty` (`CONIN$` on Windows) in the child; when no controlling terminal is available it prints an error and exits 1 instead of aborting like GNU.
 - Birth-time (`B`) support relies on the platform metadata API (`statx`/`st_birthtime`/Win32 creation time). When the filesystem does not report a birth time, `%B` prints nothing (GNU 4.9's `%B@` emits a degenerate negative timestamp), `-newerXY` with `X=B` does not match, and a reference file with `Y=B` is an error.
 
