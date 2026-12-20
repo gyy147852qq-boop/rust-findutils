@@ -5,6 +5,7 @@
 //! 125 if killed by a signal, 126 if the command could not be run,
 //! 127 if the command was not found, 1 for other errors.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
@@ -134,14 +135,62 @@ impl Default for XargsOptions {
     }
 }
 
+/// One child argv entry, kept as raw bytes so non-UTF-8 input survives on Unix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Arg {
+    bytes: Vec<u8>,
+}
+
+impl Arg {
+    fn from_str(s: &str) -> Self {
+        Arg {
+            bytes: s.as_bytes().to_vec(),
+        }
+    }
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        Arg { bytes }
+    }
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn to_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+    fn to_os_string(&self) -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(self.bytes.clone())
+        }
+        #[cfg(not(unix))]
+        {
+            OsString::from(String::from_utf8_lossy(&self.bytes).into_owned())
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub text: String,
+    /// Exact argument bytes after NUL truncation (`text` is the lossy view).
+    pub bytes: Vec<u8>,
     pub at_line_end: bool,
     /// Whether this token ends a line that counts towards `-L`.
     /// A physical line ending in blank characters is continued on the next
     /// physical line by GNU xargs, so its trailing token does not count.
     pub counts_line: bool,
+}
+
+impl Token {
+    fn new(bytes: Vec<u8>, at_line_end: bool, counts_line: bool) -> Self {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Token {
+            text,
+            bytes,
+            at_line_end,
+            counts_line,
+        }
+    }
 }
 
 static NUL_WARNED: AtomicBool = AtomicBool::new(false);
@@ -531,20 +580,20 @@ fn tokenize_partial(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
         let mut start = 0usize;
         for (idx, &b) in input.iter().enumerate() {
             if b == delim {
-                tokens.push(Token {
-                    text: slice_text(&input[start..idx], truncate_nul),
-                    at_line_end: true,
-                    counts_line: true,
-                });
+                tokens.push(Token::new(
+                    slice_bytes(&input[start..idx], truncate_nul),
+                    true,
+                    true,
+                ));
                 start = idx + 1;
             }
         }
         if start < input.len() {
-            tokens.push(Token {
-                text: slice_text(&input[start..], truncate_nul),
-                at_line_end: true,
-                counts_line: true,
-            });
+            tokens.push(Token::new(
+                slice_bytes(&input[start..], truncate_nul),
+                true,
+                true,
+            ));
         }
         return (tokens, None);
     }
@@ -556,25 +605,29 @@ fn tokenize_partial(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
 }
 
 fn token_matches_eof(tokens: &mut Vec<Token>, opts: &XargsOptions, token: Token) -> bool {
-    if opts.eof_str.as_deref() == Some(token.text.as_str()) {
+    if opts
+        .eof_str
+        .as_deref()
+        .is_some_and(|e| e.as_bytes() == token.bytes.as_slice())
+    {
         return true;
     }
     tokens.push(token);
     false
 }
 
-fn slice_text(raw: &[u8], truncate_nul: bool) -> String {
+fn slice_bytes(raw: &[u8], truncate_nul: bool) -> Vec<u8> {
     let end = if truncate_nul {
         raw.iter().position(|&b| b == 0).unwrap_or(raw.len())
     } else {
         raw.len()
     };
-    String::from_utf8_lossy(&raw[..end]).into_owned()
+    raw[..end].to_vec()
 }
 
-fn buf_text(buf: &[u8]) -> String {
+fn buf_bytes(buf: &[u8]) -> Vec<u8> {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
+    buf[..end].to_vec()
 }
 
 fn is_c_space(b: u8) -> bool {
@@ -623,11 +676,7 @@ fn tokenize_default(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
                 b'\n' => {
                     if item_started {
                         let counts_line = !prev_c.is_some_and(is_c_blank);
-                        let token = Token {
-                            text: buf_text(&buf),
-                            at_line_end: true,
-                            counts_line,
-                        };
+                        let token = Token::new(buf_bytes(&buf), true, counts_line);
                         if token_matches_eof(&mut tokens, opts, token) {
                             stopped = true;
                             break 'input;
@@ -642,11 +691,7 @@ fn tokenize_default(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
                 }
                 b' ' | b'\t' => {
                     if item_started {
-                        let token = Token {
-                            text: buf_text(&buf),
-                            at_line_end: false,
-                            counts_line: false,
-                        };
+                        let token = Token::new(buf_bytes(&buf), false, false);
                         if token_matches_eof(&mut tokens, opts, token) {
                             stopped = true;
                             break 'input;
@@ -703,11 +748,7 @@ fn tokenize_default(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
         }
     }
     if error.is_none() && item_started {
-        tokens.push(Token {
-            text: buf_text(&buf),
-            at_line_end: true,
-            counts_line: true,
-        });
+        tokens.push(Token::new(buf_bytes(&buf), true, true));
     }
     (tokens, error)
 }
@@ -731,11 +772,7 @@ fn tokenize_replace(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
             TokState::Norm => match c {
                 b'\n' => {
                     if line_started {
-                        let token = Token {
-                            text: buf_text(&buf),
-                            at_line_end: true,
-                            counts_line: true,
-                        };
+                        let token = Token::new(buf_bytes(&buf), true, true);
                         if token_matches_eof(&mut tokens, opts, token) {
                             stopped = true;
                             break 'input;
@@ -790,34 +827,56 @@ fn tokenize_replace(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<St
         }
     }
     if error.is_none() && line_started {
-        tokens.push(Token {
-            text: buf_text(&buf),
-            at_line_end: true,
-            counts_line: true,
-        });
+        tokens.push(Token::new(buf_bytes(&buf), true, true));
     }
     (tokens, error)
 }
 
-fn arg_cost(s: &str) -> usize {
-    s.len() + 1
+fn arg_cost(a: &Arg) -> usize {
+    a.as_bytes().len() + 1
 }
 
-/// Split tokens into command batches according to -I, -n, -L, -s and -x.
-pub fn build_batches(
+fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        // Preserve the previous str::replace("", ...) behavior for valid
+        // UTF-8 arguments; invalid input is left untouched.
+        return match std::str::from_utf8(haystack) {
+            Ok(s) => s
+                .replace("", &String::from_utf8_lossy(replacement))
+                .into_bytes(),
+            Err(_) => haystack.to_vec(),
+        };
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0usize;
+    while i < haystack.len() {
+        if haystack[i..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            i += needle.len();
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Byte-preserving batch builder used by `run`.
+fn build_batches_raw(
     tokens: &[Token],
     opts: &XargsOptions,
     base_args: &[String],
-) -> Result<Vec<Vec<String>>, String> {
-    let base_cost: usize = base_args.iter().map(|a| arg_cost(a)).sum();
-    let mut batches: Vec<Vec<String>> = Vec::new();
+) -> Result<Vec<Vec<Arg>>, String> {
+    let base: Vec<Arg> = base_args.iter().map(|s| Arg::from_str(s)).collect();
+    let base_cost: usize = base.iter().map(arg_cost).sum();
+    let mut batches: Vec<Vec<Arg>> = Vec::new();
 
     if let Some(rep) = &opts.replace_str {
         // One logical line per invocation; substitute rep in base_args.
-        let mut lines: Vec<Vec<String>> = Vec::new();
-        let mut cur: Vec<String> = Vec::new();
+        let mut lines: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut cur: Vec<Vec<u8>> = Vec::new();
         for t in tokens {
-            cur.push(t.text.clone());
+            cur.push(t.bytes.clone());
             if t.at_line_end {
                 lines.push(std::mem::take(&mut cur));
             }
@@ -828,12 +887,24 @@ pub fn build_batches(
         // GNU xargs -I does not execute the command at all when no
         // non-blank input line was read (even without -r).
         for line in lines {
-            let replacement = line.join(" ");
-            let args: Vec<String> = base_args
+            let mut replacement = Vec::new();
+            for (i, part) in line.iter().enumerate() {
+                if i > 0 {
+                    replacement.push(b' ');
+                }
+                replacement.extend_from_slice(part);
+            }
+            let args: Vec<Arg> = base
                 .iter()
-                .map(|a| a.replace(rep.as_str(), &replacement))
+                .map(|a| {
+                    Arg::from_bytes(replace_all_bytes(
+                        a.as_bytes(),
+                        rep.as_bytes(),
+                        &replacement,
+                    ))
+                })
                 .collect();
-            let cost: usize = args.iter().map(|a| arg_cost(a)).sum();
+            let cost: usize = args.iter().map(arg_cost).sum();
             if cost > opts.max_chars {
                 return Err(format!(
                     "command too long ({} > -s {})",
@@ -850,16 +921,16 @@ pub fn build_batches(
     // GNU implies -x when -L (or -I) is in effect; an explicit -x always
     // sticks even if a later mutually exclusive option clears -L/-I.
     let exit_if_size = opts.exit_if_size || opts.replace_str.is_some() || max_lines.is_some();
-    let mut cur: Vec<String> = Vec::new();
+    let mut cur: Vec<Arg> = Vec::new();
     let mut cur_cost = base_cost;
     let mut cur_lines = 0usize;
 
-    let flush = |cur: &mut Vec<String>,
+    let flush = |cur: &mut Vec<Arg>,
                  cur_cost: &mut usize,
                  cur_lines: &mut usize,
-                 batches: &mut Vec<Vec<String>>| {
+                 batches: &mut Vec<Vec<Arg>>| {
         if !cur.is_empty() {
-            let mut args = base_args.to_vec();
+            let mut args = base.to_vec();
             args.append(cur);
             batches.push(args);
         }
@@ -868,7 +939,8 @@ pub fn build_batches(
     };
 
     for t in tokens {
-        let cost = arg_cost(&t.text);
+        let arg = Arg::from_bytes(t.bytes.clone());
+        let cost = arg_cost(&arg);
         let would_exceed_args = max_args.is_some_and(|m| cur.len() >= m);
         let would_exceed_lines = max_lines.is_some_and(|m| cur_lines >= m);
         let would_exceed_chars = cur_cost + cost > opts.max_chars;
@@ -887,7 +959,7 @@ pub fn build_batches(
             }
             flush(&mut cur, &mut cur_cost, &mut cur_lines, &mut batches);
         }
-        cur.push(t.text.clone());
+        cur.push(arg);
         cur_cost += cost;
         if t.counts_line {
             cur_lines += 1;
@@ -896,9 +968,25 @@ pub fn build_batches(
     flush(&mut cur, &mut cur_cost, &mut cur_lines, &mut batches);
 
     if batches.is_empty() && !opts.no_run_if_empty {
-        batches.push(base_args.to_vec());
+        batches.push(base);
     }
     Ok(batches)
+}
+
+/// Split tokens into command batches according to -I, -n, -L, -s and -x.
+/// The returned strings are a lossy view; `run` uses the byte-preserving
+/// builder directly so non-UTF-8 arguments survive on Unix.
+pub fn build_batches(
+    tokens: &[Token],
+    opts: &XargsOptions,
+    base_args: &[String],
+) -> Result<Vec<Vec<String>>, String> {
+    build_batches_raw(tokens, opts, base_args).map(|batches| {
+        batches
+            .into_iter()
+            .map(|args| args.into_iter().map(|a| a.to_lossy()).collect())
+            .collect()
+    })
 }
 
 fn ansi_c_escape_byte(b: u8) -> String {
@@ -994,6 +1082,87 @@ fn quote_for_trace(s: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+enum TraceUnit {
+    Char(char),
+    Invalid(u8),
+}
+
+/// Byte-oriented version of [`quote_for_trace`]: invalid UTF-8 bytes are
+/// escaped in `$'\ooo'` runs like control bytes, matching GNU in the C locale.
+fn quote_for_trace_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return quote_for_trace(s);
+    }
+    let mut units = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(rest) => {
+                units.extend(rest.chars().map(TraceUnit::Char));
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&bytes[i..i + valid]) {
+                        units.extend(prefix.chars().map(TraceUnit::Char));
+                    }
+                    i += valid;
+                }
+                let bad_len = e.error_len().unwrap_or(bytes.len() - i).max(1);
+                for _ in 0..bad_len {
+                    if i < bytes.len() {
+                        units.push(TraceUnit::Invalid(bytes[i]));
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    let is_escape = |u: TraceUnit| match u {
+        TraceUnit::Invalid(_) => true,
+        TraceUnit::Char(c) => c.is_control(),
+    };
+    let mut out = String::new();
+    let mut j = 0usize;
+    while j < units.len() {
+        if is_escape(units[j]) {
+            if out.is_empty() {
+                out.push_str("''");
+            }
+            out.push_str("$'");
+            while j < units.len() && is_escape(units[j]) {
+                match units[j] {
+                    TraceUnit::Char(c) => {
+                        let mut buf = [0u8; 4];
+                        for b in c.encode_utf8(&mut buf).bytes() {
+                            out.push_str(&ansi_c_escape_byte(b));
+                        }
+                    }
+                    TraceUnit::Invalid(b) => out.push_str(&ansi_c_escape_byte(b)),
+                }
+                j += 1;
+            }
+            out.push('\'');
+        } else {
+            out.push('\'');
+            while j < units.len() && !is_escape(units[j]) {
+                if let TraceUnit::Char(c) = units[j] {
+                    if c == '\'' {
+                        out.push_str("'\\''");
+                    } else {
+                        out.push(c);
+                    }
+                }
+                j += 1;
+            }
+            out.push('\'');
+        }
+    }
+    out
+}
+
 fn normalize_exit(code: i32) -> i32 {
     match code {
         0 => 0,
@@ -1026,7 +1195,7 @@ impl Agg {
     }
 }
 
-fn confirm_interactive(args: &[String]) -> bool {
+fn confirm_interactive(args: &[Arg]) -> bool {
     let tty = File::open("/dev/tty").or_else(|_| File::open("CONIN$"));
     let mut tty = match tty {
         Ok(t) => t,
@@ -1035,7 +1204,7 @@ fn confirm_interactive(args: &[String]) -> bool {
     let prompt = format!(
         "{}?...",
         args.iter()
-            .map(|a| quote_for_trace(a))
+            .map(|a| quote_for_trace_bytes(a.as_bytes()))
             .collect::<Vec<_>>()
             .join(" ")
     );
@@ -1058,7 +1227,7 @@ fn confirm_interactive(args: &[String]) -> bool {
     }
 }
 
-fn run_one(args: &[String], opts: &XargsOptions, slot: usize) -> i32 {
+fn run_one(args: &[Arg], opts: &XargsOptions, slot: usize) -> i32 {
     if opts.interactive {
         if !confirm_interactive(args) {
             return 0;
@@ -1066,13 +1235,16 @@ fn run_one(args: &[String], opts: &XargsOptions, slot: usize) -> i32 {
     } else if opts.verbose {
         let line = args
             .iter()
-            .map(|a| quote_for_trace(a))
+            .map(|a| quote_for_trace_bytes(a.as_bytes()))
             .collect::<Vec<_>>()
             .join(" ");
         let _ = writeln!(io::stderr(), "{line}");
     }
-    let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..]);
+    let prog = args[0].to_lossy();
+    let mut cmd = Command::new(args[0].to_os_string());
+    for a in &args[1..] {
+        cmd.arg(a.to_os_string());
+    }
     if opts.open_tty {
         let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
         match File::open(tty) {
@@ -1091,9 +1263,9 @@ fn run_one(args: &[String], opts: &XargsOptions, slot: usize) -> i32 {
         cmd.env(var, slot.to_string());
     }
     match cmd.status() {
-        Ok(st) => status_code(st, &args[0]),
+        Ok(st) => status_code(st, &prog),
         Err(e) => {
-            let _ = writeln!(io::stderr(), "xargs: {}: {e}", args[0]);
+            let _ = writeln!(io::stderr(), "xargs: {}: {e}", prog);
             if e.kind() == io::ErrorKind::NotFound {
                 127
             } else {
@@ -1113,7 +1285,7 @@ fn status_code(st: ExitStatus, prog: &str) -> i32 {
     }
 }
 
-fn execute_batches(batches: Vec<Vec<String>>, opts: &XargsOptions) -> i32 {
+fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions) -> i32 {
     // `-P 0` is stored as usize::MAX ("as many as possible"); one worker per
     // batch is the effective upper bound and keeps channel sizing finite.
     let max_procs = opts.max_procs.min(batches.len()).max(1);
@@ -1129,7 +1301,7 @@ fn execute_batches(batches: Vec<Vec<String>>, opts: &XargsOptions) -> i32 {
         return agg.code;
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let (job_tx, job_rx) = mpsc::sync_channel::<Vec<String>>(max_procs.saturating_mul(2));
+    let (job_tx, job_rx) = mpsc::sync_channel::<Vec<Arg>>(max_procs.saturating_mul(2));
     let job_rx = Arc::new(std::sync::Mutex::new(job_rx));
     let (res_tx, res_rx) = mpsc::channel::<i32>();
     let opts_ref = opts.clone();
@@ -1289,7 +1461,7 @@ pub fn run(args: Vec<String>) -> i32 {
         return 1;
     }
     let (tokens, token_error) = tokenize_partial(&input, &opts);
-    let batches = match build_batches(&tokens, &opts, &base_args) {
+    let batches = match build_batches_raw(&tokens, &opts, &base_args) {
         Ok(b) => b,
         Err(e) => {
             let _ = writeln!(io::stderr(), "xargs: {e}");
@@ -1682,5 +1854,96 @@ mod tests {
         assert!(buf <= lim.posix_arg_size_max.max(lim.posix_arg_size_min));
         assert_eq!(sensible_arg_max(1_000_000), DEFAULT_MAX_CHARS);
         assert_eq!(sensible_arg_max(100_000), 100_000);
+    }
+
+    #[test]
+    fn tokenize_retains_raw_non_utf8_bytes() {
+        let o = XargsOptions::default();
+        let t = tokenize(b"a\xffb c\n", &o).unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].bytes, b"a\xffb");
+        assert_eq!(t[1].bytes, b"c");
+        // The public lossy text view still works for display/API users.
+        assert_eq!(t[0].text, "a\u{fffd}b");
+
+        let o0 = XargsOptions {
+            null: true,
+            ..Default::default()
+        };
+        let t0 = tokenize(b"x\xffy\0z\0", &o0).unwrap();
+        assert_eq!(t0[0].bytes, b"x\xffy");
+        assert_eq!(t0[1].bytes, b"z");
+
+        let od = XargsOptions {
+            delimiter: Some(b':'),
+            ..Default::default()
+        };
+        let td = tokenize(b"a\xff\0b:c!", &od).unwrap();
+        assert_eq!(td[0].bytes, b"a\xff");
+        assert_eq!(td[1].bytes, b"c!");
+
+        let oi = XargsOptions {
+            replace_str: Some("{}".to_string()),
+            ..Default::default()
+        };
+        let ti = tokenize(b"p\xffq r\n", &oi).unwrap();
+        assert_eq!(ti[0].bytes, b"p\xffq r");
+
+        // -E matches raw bytes, not the lossy replacement-character view.
+        let oe = XargsOptions {
+            eof_str: Some("a\u{fffd}b".to_string()),
+            ..Default::default()
+        };
+        let te = tokenize(b"a\xffb\nnext\n", &oe).unwrap();
+        assert_eq!(te.len(), 2);
+        assert_eq!(te[0].bytes, b"a\xffb");
+    }
+
+    #[test]
+    fn raw_batches_preserve_non_utf8_and_replace() {
+        let o = XargsOptions {
+            max_args: Some(1),
+            ..Default::default()
+        };
+        let t = tokenize(b"a\xffb c\n", &o).unwrap();
+        let b = build_batches_raw(&t, &o, &["printf".to_string(), "<%s>".to_string()]).unwrap();
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0][2].as_bytes(), b"a\xffb");
+        assert_eq!(b[1][2].as_bytes(), b"c");
+        // Public helper still exposes the lossy string view.
+        let lossy = build_batches(&t, &o, &["printf".to_string()]).unwrap();
+        assert_eq!(lossy[0][1], "a\u{fffd}b");
+
+        let oi = XargsOptions {
+            replace_str: Some("{}".to_string()),
+            max_chars: 1000,
+            ..Default::default()
+        };
+        let ti = tokenize(b"p\xffq r\n", &oi).unwrap();
+        let bi = build_batches_raw(&ti, &oi, &["pre-{}".to_string(), "{}".to_string()]).unwrap();
+        assert_eq!(bi[0][0].as_bytes(), b"pre-p\xffq r");
+        assert_eq!(bi[0][1].as_bytes(), b"p\xffq r");
+
+        // -s accounting counts raw bytes (2 + NUL = 3), not the 3-byte
+        // replacement character in the lossy view.
+        let tc = tokenize(b"x\xff\n", &XargsOptions::default()).unwrap();
+        let oc = XargsOptions {
+            max_chars: 5,
+            ..Default::default()
+        };
+        let bc = build_batches_raw(&tc, &oc, &["e".to_string()]).unwrap();
+        assert_eq!(bc.len(), 1);
+        assert_eq!(bc[0][1].as_bytes(), b"x\xff");
+    }
+
+    #[test]
+    fn trace_quoting_handles_invalid_utf8() {
+        assert_eq!(quote_for_trace_bytes(b"a\xffb"), "'a'$'\\377''b'");
+        assert_eq!(quote_for_trace_bytes(b"\xff"), "''$'\\377'");
+        assert_eq!(quote_for_trace_bytes(b"a\xffb c"), "'a'$'\\377''b c'");
+        assert_eq!(quote_for_trace_bytes(b"\xff\xfe"), "''$'\\377\\376'");
+        // Valid UTF-8 still goes through the Unicode-aware path.
+        assert_eq!(quote_for_trace_bytes("café".as_bytes()), "café");
+        assert_eq!(quote_for_trace_bytes(b"caf\xc3\xa9"), "café");
     }
 }

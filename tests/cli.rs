@@ -867,6 +867,42 @@ fn xargs_trace_quotes_like_gnulib_shell_escape() {
     assert!(lines[2].ends_with(" plain"), "stderr={err}");
 }
 
+#[cfg(unix)]
+#[test]
+fn xargs_preserves_non_utf8_input_bytes() {
+    // Default tokenization passes raw bytes through to the child argv.
+    let o = run_xargs(&s(&["printf", "<%s>"]), b"a\xffb\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, b"<a\xffb>");
+
+    // -0 and -d tokenize raw bytes without replacement-character loss.
+    let o = run_xargs(&s(&["-0", "printf", "<%s>"]), b"x\xffy\0");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"<x\xffy>");
+    let o = run_xargs(&s(&["-d", ":", "printf", "<%s>"]), b"m\xffn:\xfe:");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"<m\xffn><\xfe>");
+
+    // -I substitutes the exact line bytes into the initial arguments.
+    let o = run_xargs(&s(&["-I", "{}", "printf", "<%s>", "pre-{}"]), b"p\xffq\n");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"<pre-p\xffq>");
+
+    // -t quotes invalid UTF-8 bytes like GNU in the C locale.
+    let o = run_xargs(&s(&["-0", "-t", "printf", "<%s>"]), b"a\xffb\0");
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"<a\xffb>");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("'a'$'\\377''b'"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 #[test]
 fn xargs_help_and_version() {
     let o = run_xargs(&s(&["--help"]), b"");
@@ -1469,9 +1505,10 @@ fn find_fractional_time_predicates() {
         .write(true)
         .open(t.path("two.dat"))
         .unwrap();
-    // 2 days + 30s: centered inside the -mmin exact-window boundaries
-    // (the exact window for N minutes is [60*(N-1), 60*N) seconds old).
-    let modified = SystemTime::now() - Duration::from_secs(2 * 86_400 + 30);
+    // 2 days + 1s: keeps almost a minute of headroom before the upper edge
+    // of the -mmin window for 2880.999 (the exact window for N minutes is
+    // [60*(N-1), 60*N) seconds old), while staying above 2880.001's window.
+    let modified = SystemTime::now() - Duration::from_secs(2 * 86_400 + 1);
     f.set_times(FileTimes::new().set_modified(modified))
         .unwrap();
     drop(f);
@@ -1485,11 +1522,11 @@ fn find_fractional_time_predicates() {
         ("-2", false),
         ("-2.5", true),
         ("-3", true),
-        ("2880.1", false), // -mmin exact window [(n-1)*60, n*60)
-        ("2880.9", true),  // -mmin
-        ("2881", true),    // -mmin
-        ("-2881", true),   // -mmin
-        ("+2881", false),  // -mmin
+        ("2880.001", false), // -mmin exact window [(n-1)*60, n*60)
+        ("2880.999", true),  // -mmin
+        ("2881", true),      // -mmin
+        ("-2881", true),     // -mmin
+        ("+2881", false),    // -mmin
     ];
     for (spec, expected) in cases {
         let flag = if spec.trim_start_matches(['+', '-']).parse::<f64>().unwrap() >= 100.0 {

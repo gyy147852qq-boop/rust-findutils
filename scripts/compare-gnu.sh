@@ -390,6 +390,14 @@ compare_xargs_full "--show-limits stderr"   "a\n" --show-limits echo
 compare_xargs_full "-s clamp warning"       "a\n" -s 999999999 echo
 compare_xargs_full "-t shell escape trace"  "a b\0a\tb\0plain\0a'b\0" -0 -t -n 1 printf '[%s]\n'
 
+if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+  compare_xargs_full "non-UTF-8 default argv" "a\\xffb\n" printf '<%s>'
+  compare_xargs_full "non-UTF-8 -0 argv" "x\\xffy\0" -0 printf '<%s>'
+  compare_xargs_full "non-UTF-8 -d argv" "m\\xffn:\\xfe:" -d : printf '<%s>'
+  compare_xargs_full "non-UTF-8 -I argv" "p\\xffq r\n" -I{} printf '<%s>' 'pre-{}'
+  compare_xargs_full "non-UTF-8 -t trace" "a\\xffb\0\\xff\0" -0 -t -n 1 printf '<%s>'
+fi
+
 # -o (--open-tty) needs a controlling terminal; exercise it under `script`
 # when available (util-linux, Linux CI).
 if [ "$(uname -s 2>/dev/null)" = "Linux" ] && command -v script >/dev/null 2>&1; then
