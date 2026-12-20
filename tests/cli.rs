@@ -1261,6 +1261,150 @@ fn find_preserves_non_utf8_starting_points_and_files0_from() {
     assert_eq!(o.stdout, expected0);
 }
 
+// -exec* command arguments, -fprint* destination paths and -newer*/-samefile
+// reference paths must keep raw argv bytes on Unix too.
+#[cfg(target_os = "linux")]
+#[test]
+fn find_preserves_non_utf8_expression_command_and_file_args() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::SystemTime;
+
+    let t = TempTree::new("nonutf8expr");
+    let raw_dir = t.root.join(OsString::from_vec(b"dir_\xfe".to_vec()));
+    fs::create_dir(&raw_dir).unwrap();
+    let child = raw_dir.join("ok.txt");
+    fs::write(&child, b"x").unwrap();
+    let root_raw = raw_dir.as_os_str().as_bytes().to_vec();
+    let mut child_raw = root_raw.clone();
+    child_raw.extend_from_slice(b"/ok.txt");
+
+    // Raw -exec command path, raw argument bytes and raw {} substitution.
+    let raw_exec = t.root.join(OsString::from_vec(b"run_\xfc".to_vec()));
+    fs::write(&raw_exec, b"#!/bin/sh\nprintf '<%s>' \"$@\"\n").unwrap();
+    fs::set_permissions(&raw_exec, fs::Permissions::from_mode(0o755)).unwrap();
+    let raw_arg = OsString::from_vec(b"pre_\xfb{}post_\xfa".to_vec());
+    let o = Command::new(FIND)
+        .arg(&raw_dir)
+        .args(["-name", "ok.txt", "-exec"])
+        .arg(&raw_exec)
+        .arg(&raw_arg)
+        .arg(";")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let mut expected = b"<pre_\xfb".to_vec();
+    expected.extend_from_slice(&child_raw);
+    expected.extend_from_slice(b"post_\xfa>");
+    assert_eq!(o.stdout, expected);
+
+    // Raw template + path bytes in the batched `-exec ... {} +` form.
+    let raw_prefix = OsString::from_vec(b"prefix_\xfb".to_vec());
+    let o = Command::new(FIND)
+        .arg(&raw_dir)
+        .args(["-name", "ok.txt", "-exec"])
+        .arg(&raw_exec)
+        .arg(&raw_prefix)
+        .args(["{}", "+"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let mut expected = b"<prefix_\xfb><".to_vec();
+    expected.extend_from_slice(&child_raw);
+    expected.push(b'>');
+    assert_eq!(o.stdout, expected);
+
+    // Raw -fprint / -fprint0 / -fprintf destination file names.
+    let out_path = t.root.join(OsString::from_vec(b"out_\xfc".to_vec()));
+    let o = Command::new(FIND)
+        .arg(&raw_dir)
+        .args(["-name", "ok.txt", "-fprint"])
+        .arg(&out_path)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let mut expected = child_raw.clone();
+    expected.push(b'\n');
+    assert_eq!(fs::read(&out_path).unwrap(), expected);
+
+    let out_path0 = t.root.join(OsString::from_vec(b"out0_\xfc".to_vec()));
+    let o = Command::new(FIND)
+        .arg(&raw_dir)
+        .args(["-name", "ok.txt", "-fprint0"])
+        .arg(&out_path0)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let mut expected = child_raw.clone();
+    expected.push(0);
+    assert_eq!(fs::read(&out_path0).unwrap(), expected);
+
+    let out_fmt = t.root.join(OsString::from_vec(b"outfmt_\xfc".to_vec()));
+    let o = Command::new(FIND)
+        .arg(&raw_dir)
+        .args(["-name", "ok.txt", "-fprintf"])
+        .arg(&out_fmt)
+        .args(["%p|%f\n"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let mut expected = child_raw.clone();
+    expected.extend_from_slice(b"|ok.txt\n");
+    assert_eq!(fs::read(&out_fmt).unwrap(), expected);
+
+    // Raw reference file paths for -newer, -newermm and -samefile.
+    let raw_ref = t.root.join(OsString::from_vec(b"ref_\xfb".to_vec()));
+    fs::write(&raw_ref, b"").unwrap();
+    let f = fs::File::options().write(true).open(&raw_ref).unwrap();
+    f.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    drop(f);
+    let mut expected0 = child_raw.clone();
+    expected0.push(0);
+    for pred in ["-newer", "-newermm"] {
+        let o = Command::new(FIND)
+            .arg(&raw_dir)
+            .args(["-name", "ok.txt", pred])
+            .arg(&raw_ref)
+            .arg("-print0")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{pred} stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(o.stdout, expected0, "{pred}");
+    }
+
+    let hardlink = raw_dir.join("alias.txt");
+    fs::hard_link(&raw_ref, &hardlink).unwrap();
+    let o = Command::new(FIND)
+        .arg(&raw_dir)
+        .args(["-samefile"])
+        .arg(&raw_ref)
+        .arg("-print0")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let mut expected = root_raw.clone();
+    expected.extend_from_slice(b"/alias.txt");
+    expected.push(0);
+    assert_eq!(o.stdout, expected);
+}
+
 #[cfg(unix)]
 #[test]
 fn find_ls_and_printf_disk_blocks_match_stat() {

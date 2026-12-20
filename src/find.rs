@@ -108,6 +108,8 @@ pub enum PermKind {
 #[derive(Debug)]
 pub struct ExecAction {
     pub template: Vec<String>,
+    /// Raw argv bytes of the command template on Unix (lossy bytes elsewhere).
+    template_raw: Vec<Vec<u8>>,
     pub plus: bool,
     pub dir: bool,
     pub ok: bool,
@@ -181,11 +183,11 @@ pub enum Leaf {
     },
     Printf(String),
     Fprint {
-        file: String,
+        file: Vec<u8>,
         nul: bool,
     },
     Fprintf {
-        file: String,
+        file: Vec<u8>,
         format: String,
     },
     Ls,
@@ -248,8 +250,14 @@ impl Expr {
     }
 }
 
+#[derive(Clone)]
+struct Token {
+    raw: Vec<u8>,
+    text: String,
+}
+
 struct ParserState {
-    tokens: Vec<String>,
+    tokens: Vec<Token>,
     pos: usize,
     cfg: FindConfig,
     regextype: RegexSyntax,
@@ -257,10 +265,14 @@ struct ParserState {
 
 impl ParserState {
     fn peek(&self) -> Option<&str> {
-        self.tokens.get(self.pos).map(|s| s.as_str())
+        self.tokens.get(self.pos).map(|t| t.text.as_str())
     }
     fn next(&mut self) -> Option<String> {
-        let t = self.tokens.get(self.pos).cloned();
+        self.next_raw()
+            .map(|raw| String::from_utf8_lossy(&raw).into_owned())
+    }
+    fn next_raw(&mut self) -> Option<Vec<u8>> {
+        let t = self.tokens.get(self.pos).map(|t| t.raw.clone());
         if t.is_some() {
             self.pos += 1;
         }
@@ -268,6 +280,10 @@ impl ParserState {
     }
     fn take_arg(&mut self, pred: &str) -> Result<String, String> {
         self.next()
+            .ok_or_else(|| format!("missing argument to `{pred}'"))
+    }
+    fn take_arg_raw(&mut self, pred: &str) -> Result<Vec<u8>, String> {
+        self.next_raw()
             .ok_or_else(|| format!("missing argument to `{pred}'"))
     }
 
@@ -481,8 +497,10 @@ impl ParserState {
                 Leaf::Used { cmp, n }
             }
             "-newer" | "-anewer" | "-cnewer" => {
-                let f = self.take_arg(&tok)?;
-                let meta = fs::metadata(&f).map_err(|e| format!("'{f}': {e}"))?;
+                let f = self.take_arg_raw(&tok)?;
+                let path = PathBuf::from(os_from_raw(&f));
+                let disp = String::from_utf8_lossy(&f);
+                let meta = fs::metadata(&path).map_err(|e| format!("'{disp}': {e}"))?;
                 // GNU compares the current file's access/change/modify time with
                 // the reference file's modification time.
                 let t = file_time(&meta, TimeField::Modify).unwrap_or(UNIX_EPOCH);
@@ -516,15 +534,17 @@ impl ParserState {
                     b't' => None,
                     _ => return Err(format!("invalid predicate `{t}'")),
                 };
-                let arg = self.take_arg(&tok)?;
+                let arg_raw = self.take_arg_raw(&tok)?;
+                let arg = String::from_utf8_lossy(&arg_raw);
                 let reference = match y {
                     None => parse_date_string(&arg).ok_or_else(|| {
                         format!("I cannot figure out how to interpret '{arg}' as a date or time")
                     })?,
                     Some(field) => {
-                        let meta = fs::metadata(&arg).map_err(|e| format!("'{arg}': {e}"))?;
+                        let path = PathBuf::from(os_from_raw(&arg_raw));
+                        let meta = fs::metadata(&path).map_err(|e| format!("'{arg}': {e}"))?;
                         let ts = if matches!(field, TimeField::Birth) {
-                            birth_time_for_path(Path::new(&arg), &meta, true)
+                            birth_time_for_path(&path, &meta, true)
                         } else {
                             file_time(&meta, field)
                         };
@@ -622,8 +642,10 @@ impl ParserState {
                 Leaf::Inum(cmp, n)
             }
             "-samefile" => {
-                let f = self.take_arg(&tok)?;
-                let meta = fs::metadata(&f).map_err(|e| format!("'{f}': {e}"))?;
+                let f = self.take_arg_raw(&tok)?;
+                let path = PathBuf::from(os_from_raw(&f));
+                let disp = String::from_utf8_lossy(&f);
+                let meta = fs::metadata(&path).map_err(|e| format!("'{disp}': {e}"))?;
                 let (dev, ino) = dev_ino(&meta);
                 Leaf::SameFile { dev, ino }
             }
@@ -639,15 +661,15 @@ impl ParserState {
             "-delete" => Leaf::Delete,
             "-printf" => Leaf::Printf(self.take_arg(&tok)?),
             "-fprint" => Leaf::Fprint {
-                file: self.take_arg(&tok)?,
+                file: self.take_arg_raw(&tok)?,
                 nul: false,
             },
             "-fprint0" => Leaf::Fprint {
-                file: self.take_arg(&tok)?,
+                file: self.take_arg_raw(&tok)?,
                 nul: true,
             },
             "-fprintf" => {
-                let file = self.take_arg(&tok)?;
+                let file = self.take_arg_raw(&tok)?;
                 let format = self.take_arg(&tok)?;
                 Leaf::Fprintf { file, format }
             }
@@ -657,16 +679,17 @@ impl ParserState {
                 let dir = tok.ends_with("dir");
                 let ok = tok.starts_with("-ok");
                 let mut template: Vec<String> = Vec::new();
+                let mut template_raw: Vec<Vec<u8>> = Vec::new();
                 let mut plus = false;
                 loop {
                     let a = self
-                        .next()
+                        .next_raw()
                         .ok_or_else(|| format!("missing argument to `{tok}'"))?;
-                    if a == ";" {
+                    if a.as_slice() == b";" {
                         break;
                     }
-                    if a == "+" {
-                        if template.last().map(|s| s.as_str()) != Some("{}") {
+                    if a.as_slice() == b"+" {
+                        if template_raw.last().map(|s| s.as_slice()) != Some(b"{}".as_slice()) {
                             return Err(format!(
                                 "only one instance of {{}} is supported with `{tok} ... +'"
                             ));
@@ -674,13 +697,15 @@ impl ParserState {
                         plus = true;
                         break;
                     }
-                    template.push(a);
+                    template.push(String::from_utf8_lossy(&a).into_owned());
+                    template_raw.push(a);
                 }
                 if template.is_empty() {
                     return Err(format!("missing command for `{tok}'"));
                 }
                 Leaf::Exec(ExecAction {
                     template,
+                    template_raw,
                     plus,
                     dir,
                     ok,
@@ -1284,7 +1309,7 @@ pub struct Ctx {
     pruned: Cell<bool>,
     current: RefCell<Option<Current>>,
     out: RefCell<BufWriter<io::Stdout>>,
-    files: RefCell<HashMap<String, File>>,
+    files: RefCell<HashMap<Vec<u8>, File>>,
     now: SystemTime,
     roots: Vec<Vec<u8>>,
 }
@@ -1302,21 +1327,22 @@ impl Ctx {
         }
     }
 
-    fn write_file(&self, name: &str, bytes: &[u8]) {
+    fn write_file(&self, name: &[u8], bytes: &[u8]) {
         let mut files = self.files.borrow_mut();
         if !files.contains_key(name) {
             match OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(name)
+                .open(os_from_raw(name))
             {
                 Ok(f) => {
-                    files.insert(name.to_string(), f);
+                    files.insert(name.to_vec(), f);
                 }
                 Err(e) => {
                     self.had_error.set(true);
-                    let _ = writeln!(io::stderr(), "find: '{name}': {e}");
+                    let disp = String::from_utf8_lossy(name);
+                    let _ = writeln!(io::stderr(), "find: '{disp}': {e}");
                     return;
                 }
             }
@@ -1434,9 +1460,12 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
         roots.push(a.to_vec());
         i += 1;
     }
-    let expr_tokens: Vec<String> = raw_args[i..]
+    let expr_tokens: Vec<Token> = raw_args[i..]
         .iter()
-        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .map(|b| Token {
+            raw: b.clone(),
+            text: String::from_utf8_lossy(b).into_owned(),
+        })
         .collect();
     let mut p = ParserState {
         tokens: expr_tokens,
@@ -1460,7 +1489,7 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
         let _ = writeln!(
             io::stderr(),
             "find: paths must precede expression: `{}'",
-            p.tokens[p.pos]
+            p.tokens[p.pos].text
         );
         return 1;
     }
@@ -2192,7 +2221,7 @@ fn eval_exec(act: &ExecAction, ctx: &Ctx, cur: &Current) -> bool {
             cur.raw.clone()
         };
         let args: Vec<OsString> = act
-            .template
+            .template_raw
             .iter()
             .map(|t| subst_template(t, &dir_raw))
             .collect();
@@ -2221,30 +2250,20 @@ fn eval_exec(act: &ExecAction, ctx: &Ctx, cur: &Current) -> bool {
     }
 }
 
-/// Replace every `{}` in a template argument with raw path bytes.
-fn subst_template(t: &str, raw: &[u8]) -> OsString {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        let tb = t.as_bytes();
-        let mut out = Vec::with_capacity(tb.len() + raw.len());
-        let mut i = 0;
-        while i < tb.len() {
-            if tb[i] == b'{' && i + 1 < tb.len() && tb[i + 1] == b'}' {
-                out.extend_from_slice(raw);
-                i += 2;
-            } else {
-                out.push(tb[i]);
-                i += 1;
-            }
+/// Replace every `{}` in a raw template argument with raw path bytes.
+fn subst_template(t: &[u8], raw: &[u8]) -> OsString {
+    let mut out = Vec::with_capacity(t.len() + raw.len());
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == b'{' && i + 1 < t.len() && t[i + 1] == b'}' {
+            out.extend_from_slice(raw);
+            i += 2;
+        } else {
+            out.push(t[i]);
+            i += 1;
         }
-        OsString::from_vec(out)
     }
-    #[cfg(not(unix))]
-    {
-        let rep = String::from_utf8_lossy(raw);
-        OsString::from(t.replace("{}", &rep))
-    }
+    os_from_raw(&out)
 }
 
 fn confirm_ok(args: &[OsString]) -> bool {
@@ -2271,11 +2290,11 @@ pub fn flush_exec(ctx: &Ctx, act: &ExecAction) {
     }
     act.pending_bytes.set(0);
     let mut args: Vec<OsString> = Vec::new();
-    for t in &act.template {
-        if t == "{}" {
+    for t in &act.template_raw {
+        if t.as_slice() == b"{}" {
             continue; // placeholder replaced by the batch below
         }
-        args.push(OsString::from(t));
+        args.push(os_from_raw(t));
     }
     args.extend(pending);
     if act.ok && !confirm_ok(&args) {

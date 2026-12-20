@@ -121,6 +121,27 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
   if "$GNU_FIND" -files0-from /dev/null -maxdepth 0 >/dev/null 2>&1; then
     compare "non-UTF-8 -files0-from"       -files0-from "$RAWLIST" -name 'ok.txt' -printf '%p|%P|%H\n'
   fi
+  RAWEXECARG="$(printf 'A\376{}B\375')"
+  compare "non-UTF-8 -exec argument"       "$RAWDIR" -name 'ok.txt' -exec printf '[%s]' "$RAWEXECARG" ';'
+  RAWSAME="$RAWDIR/same_$(printf '\373')"
+  printf 'x' > "$RAWSAME"
+  compare "non-UTF-8 -samefile path"       "$RAWDIR" -samefile "$RAWSAME" -printf '%f\n'
+  RAWREF="$TMP/ref_$(printf '\372')"
+  : > "$RAWREF"
+  touch -d '2000-01-01' "$RAWREF" 2>/dev/null || true
+  compare "non-UTF-8 -newer reference"     "$RAWDIR" -name 'ok.txt' -newer "$RAWREF" -print
+  compare "non-UTF-8 -newermm reference"   "$RAWDIR" -name 'ok.txt' -newermm "$RAWREF" -print
+  RAWOUT_G="$TMP/fout_g_$(printf '\371')"
+  RAWOUT_R="$TMP/fout_r_$(printf '\371')"
+  "$GNU_FIND" "$RAWDIR" -name 'ok.txt' -fprint "$RAWOUT_G" >/dev/null 2>&1; FG=$?
+  "$RF_FIND" "$RAWDIR" -name 'ok.txt' -fprint "$RAWOUT_R" >/dev/null 2>&1; FR=$?
+  if [ "$FG" = "$FR" ] && cmp -s "$RAWOUT_G" "$RAWOUT_R"; then
+    PASS=$((PASS+1))
+    echo "PASS: non-UTF-8 -fprint destination"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: non-UTF-8 -fprint destination (gnu exit=$FG, rust exit=$FR)"
+  fi
 fi
 compare "default walk"                    "$T"
 compare "name glob"                       "$T" -name '*.txt'
