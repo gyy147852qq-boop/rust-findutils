@@ -1855,7 +1855,8 @@ fn same_as_stdin(path: &Path) -> bool {
     let Ok(a) = fs::metadata(path) else {
         return false;
     };
-    let Ok(b) = fs::metadata("/dev/stdin") else {
+    // macOS has /dev/fd but not necessarily /dev/stdin; Linux has both.
+    let Ok(b) = fs::metadata("/dev/fd/0").or_else(|_| fs::metadata("/dev/stdin")) else {
         return false;
     };
     a.dev() == b.dev() && a.ino() == b.ino()

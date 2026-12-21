@@ -4339,7 +4339,14 @@ fn find_non_utf8_error_paths_are_c_locale_escaped() {
     let mut raw_dir = base.clone();
     raw_dir.extend_from_slice(b"/d_\xfe");
     let raw_dir = OsString::from_vec(raw_dir);
-    fs::create_dir(&raw_dir).unwrap();
+    if let Err(e) = fs::create_dir(&raw_dir) {
+        // APFS on macOS rejects non-UTF-8 file names with EILSEQ (92); the
+        // missing-path diagnostics above still cover raw-byte quoting there.
+        if e.raw_os_error() == Some(92) || e.kind() == std::io::ErrorKind::InvalidInput {
+            return;
+        }
+        panic!("create_dir failed unexpectedly: {e:?}");
+    }
     fs::write(std::path::Path::new(&raw_dir).join("child"), "x").unwrap();
     let o = run_find_raw(&[
         raw_dir.as_os_str(),
