@@ -88,7 +88,15 @@ fn run_xargs(args: &[String], stdin_data: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(stdin_data).unwrap();
+    // Diagnostics such as option errors make xargs exit without draining stdin;
+    // ignore the resulting EPIPE and let the assertions inspect its output.
+    if let Err(e) = child.stdin.as_mut().unwrap().write_all(stdin_data) {
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "failed writing stdin: {e}"
+        );
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -103,6 +111,11 @@ fn echo_cmd() -> Vec<String> {
     } else {
         vec!["echo".into()]
     }
+}
+
+/// Bytes GNU xargs charges for COMMAND: every argument's length plus its NUL.
+fn argv_cost(cmd: &[String]) -> usize {
+    cmd.iter().map(|a| a.len() + 1).sum()
 }
 
 fn build_tree() -> TempTree {
@@ -732,6 +745,23 @@ fn xargs_optional_long_args_and_abbreviations() {
     assert!(o.status.success());
     assert_eq!(out_lines(&o), vec!["pre-one-post"]);
 
+    // --max-lines takes an optional argument like -l: bare means one line.
+    let mut args = s(&["--max-lines"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b\nc d\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a b", "c d"]);
+
+    let mut args = s(&["--max-lines=2"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a\nb\nc\nd\ne\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a b", "c d", "e"]);
+
     // Ambiguous abbreviations are rejected with exit status 1.
     let mut args = s(&["--max=2"]);
     args.extend(echo_cmd());
@@ -925,11 +955,463 @@ fn xargs_exit_codes() {
 
 #[test]
 fn xargs_size_limit() {
-    let mut args = s(&["-s", "8", "-x"]);
-    args.extend(echo_cmd());
-    let o = run_xargs(&args, b"a\nb\nc\n");
+    let cmd = echo_cmd();
+    let base = argv_cost(&cmd);
+    let lim = |extra: usize| (base + extra).to_string();
+
+    // -x only takes effect together with -n or -L; alone it is a plain flush.
+    let mut args = s(&["-x", "-s", &lim(8)]);
+    args.extend(cmd.clone());
+    let o = run_xargs(&args, b"aaaa bbbb cc\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["aaaa", "bbbb cc"]);
+
+    // -x with -n makes the same oversized item fatal.
+    let mut args = s(&["-x", "-n", "10", "-s", &lim(8)]);
+    args.extend(cmd.clone());
+    let o = run_xargs(&args, b"aaaa bbbb cc\n");
     assert_eq!(o.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&o.stderr).contains("too long"));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: argument list too long\n"
+    );
+
+    // -L implies exit-if-size.
+    let mut args = s(&["-L", "10", "-s", &lim(8)]);
+    args.extend(cmd.clone());
+    let o = run_xargs(&args, b"aaaa bbbb cc\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: argument list too long\n"
+    );
+
+    // Not even the command name fits into -s.
+    let mut args = s(&["-s", &(base - 1).to_string()]);
+    args.extend(cmd.clone());
+    let o = run_xargs(&args, b"a\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: cannot fit single argument within argument list size limit\n"
+    );
+}
+
+#[test]
+fn xargs_argument_line_too_long() {
+    let cmd = echo_cmd();
+    let base = argv_cost(&cmd);
+    let lim = (base + 7).to_string();
+    // "ok" is buffered; the 8-byte item exceeds the 6-byte read budget.
+    // Plain mode flushes the pending batch before reporting the error...
+    let mut args = s(&["-s", &lim]);
+    args.extend(cmd.clone());
+    let o = run_xargs(&args, b"ok aaaaaaaa zz\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(out_lines(&o), vec!["ok"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: argument line too long\n"
+    );
+
+    // ...while -x -n (exit-if-size) drops the pending batch.
+    let mut args = s(&["-x", "-n", "2", "-s", &lim]);
+    args.extend(cmd.clone());
+    let o = run_xargs(&args, b"ok aaaaaaaa zz\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(out_lines(&o).is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: argument line too long\n"
+    );
+}
+
+#[test]
+fn xargs_replace_mode_size_and_arg_semantics() {
+    // -I{} followed by -n1: GNU silently keeps replace mode.
+    let mut args = s(&["-I{}", "-n", "1"]);
+    args.extend(echo_cmd());
+    args.push("pre-{}".into());
+    let o = run_xargs(&args, b"a b\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["pre-a b"]);
+    assert!(o.stderr.is_empty());
+
+    // -i -n1 behaves the same way.
+    let mut args = s(&["-i", "-n", "1"]);
+    args.extend(echo_cmd());
+    args.push("[{}]".into());
+    let o = run_xargs(&args, b"x\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["[x]"]);
+
+    // Replace mode reads whole lines up to -s-1 bytes.
+    let o = run_xargs(&s(&["-I{}", "-s", "5", "echo"]), b"XXXXXX\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: argument line too long\n"
+    );
+
+    // The command name alone no longer fits into -s.
+    let o = run_xargs(&s(&["-I{}", "-s", "4", "echo", "{}"]), b"X\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: cannot fit single argument within argument list size limit\n"
+    );
+
+    // The substituted argument pushes the built command line over -s.
+    let o = run_xargs(&s(&["-I{}", "-s", "8", "echo", "{}"]), b"XXXX\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: argument list too long\n"
+    );
+
+    // Empty pattern with an initial argument: nothing fits into the command.
+    let o = run_xargs(&s(&["-I", "", "-s", "12", "echo", "hi"]), b"X\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: command too long\n"
+    );
+}
+
+#[test]
+fn xargs_numeric_option_diagnostics() {
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["-n", "x", "echo"],
+            "xargs: invalid number \"x\" for -n option\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-n", "0", "echo"],
+            "xargs: value 0 for -n option should be >= 1\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-n", "-3", "echo"],
+            "xargs: value -3 for -n option should be >= 1\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-L", "0", "echo"],
+            "xargs: value 0 for -L option should be >= 1\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-l0", "echo"],
+            "xargs: value 0 for -l option should be >= 1\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["--max-lines=0", "echo"],
+            "xargs: value 0 for -l option should be >= 1\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["--max-lines=x", "echo"],
+            "xargs: invalid number \"x\" for -l option\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-s", "x", "echo"],
+            "xargs: invalid number \"x\" for -s option\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-P", "2147483648", "echo"],
+            "xargs: value 2147483648 for -P option should be <= 2147483647\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-P", "x", "echo"],
+            "xargs: invalid number \"x\" for -P option\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-P", "-1", "echo"],
+            "xargs: value -1 for -P option should be >= 0\nTry 'xargs --help' for more information.\n",
+        ),
+    ];
+    for (argv, want) in cases {
+        let o = run_xargs(&s(argv), b"a\n");
+        assert_eq!(o.status.code(), Some(1), "argv={argv:?}");
+        assert!(o.stdout.is_empty(), "argv={argv:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr).as_ref(),
+            *want,
+            "argv={argv:?}"
+        );
+    }
+
+    // -s values below 1 are clamped with a warning instead of a usage error.
+    let o = run_xargs(&s(&["-s", "0", "echo"]), b"a\n");
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.starts_with("xargs: value 0 for -s option should be >= 1\n"),
+        "stderr={err}"
+    );
+    assert!(!err.contains("Try 'xargs --help'"), "stderr={err}");
+    assert!(err.contains("cannot fit single argument"), "stderr={err}");
+
+    // Leading whitespace and an explicit + sign are accepted.
+    for n in ["+2", " 2"] {
+        let mut args = s(&["-n", n]);
+        args.extend(echo_cmd());
+        let o = run_xargs(&args, b"a b c\n");
+        assert!(o.status.success(), "n={n:?}");
+        assert_eq!(out_lines(&o), vec!["a b", "c"], "n={n:?}");
+    }
+}
+
+#[test]
+fn xargs_option_diagnostics() {
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--zzz", "echo"],
+            "xargs: unrecognized option '--zzz'\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["--max=2", "echo"],
+            "xargs: option '--max=2' is ambiguous; possibilities: '--max-lines' '--max-args' '--max-chars' '--max-procs'\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["--e", "echo"],
+            "xargs: option '--e' is ambiguous; possibilities: '--eof' '--exit'\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["--ver", "echo"],
+            "xargs: option '--ver' is ambiguous; possibilities: '--verbose' '--version'\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["--verbose=1", "echo"],
+            "xargs: option '--verbose' doesn't allow an argument\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["--max-args"],
+            "xargs: option '--max-args' requires an argument\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-n"],
+            "xargs: option requires an argument -- 'n'\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-Z", "echo"],
+            "xargs: invalid option -- 'Z'\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-zz", "--help"],
+            "xargs: invalid option -- 'z'\nTry 'xargs --help' for more information.\n",
+        ),
+        (
+            &["-n", "x", "--version"],
+            "xargs: invalid number \"x\" for -n option\nTry 'xargs --help' for more information.\n",
+        ),
+    ];
+    for (argv, want) in cases {
+        let o = run_xargs(&s(argv), b"a\n");
+        assert_eq!(o.status.code(), Some(1), "argv={argv:?}");
+        assert!(o.stdout.is_empty(), "argv={argv:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr).as_ref(),
+            *want,
+            "argv={argv:?}"
+        );
+    }
+}
+
+#[test]
+fn xargs_mutually_exclusive_warnings() {
+    // -I then -n: -n wins, the replacement pattern is dropped and stays literal.
+    let mut args = s(&["-I{}", "-n", "2"]);
+    args.extend(echo_cmd());
+    args.push("{}".into());
+    let o = run_xargs(&args, b"a b\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["{} a b"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: warning: options --replace and --max-args/-n are mutually exclusive, ignoring previous --replace value\n"
+    );
+
+    // -n then -I.
+    let mut args = s(&["-n", "2", "-I{}"]);
+    args.extend(echo_cmd());
+    args.push("{}".into());
+    let o = run_xargs(&args, b"a b\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a b"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: warning: options --max-args and --replace/-I/-i are mutually exclusive, ignoring previous --max-args value\n"
+    );
+
+    // -L then -n.
+    let mut args = s(&["-L", "1", "-n", "2"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a b"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: warning: options --max-lines and --max-args/-n are mutually exclusive, ignoring previous --max-lines value\n"
+    );
+
+    // -n then -L.
+    let mut args = s(&["-n", "2", "-L", "3"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a b"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: warning: options --max-args and -L are mutually exclusive, ignoring previous --max-args value\n"
+    );
+
+    // --max-lines=2 then -I.
+    let mut args = s(&["--max-lines=2", "-I{}"]);
+    args.extend(echo_cmd());
+    args.push("{}".into());
+    let o = run_xargs(&args, b"a b\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a b"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: warning: options --max-lines and --replace/-I/-i are mutually exclusive, ignoring previous --max-lines value\n"
+    );
+}
+
+#[test]
+fn xargs_slot_var_and_input_errors() {
+    // '=' in --process-slot-var is rejected.
+    let o = run_xargs(&s(&["--process-slot-var=A=B", "echo"]), b"a\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: option --process-slot-var may not be set to a value which includes `='\n"
+    );
+
+    // Empty slot variable name fails while unsetting variables.
+    let o = run_xargs(&s(&["--process-slot-var=", "echo"]), b"a\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: failed to unset environment variable : Invalid argument\n"
+    );
+
+    // -E is ignored (with GNU's two trailing newlines) under -0/-d.
+    let mut args = s(&["-0", "-E", "STOP"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a\0b\0");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a b"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).as_ref(),
+        "xargs: warning: the -E option has no effect if -0 or -d is used.\n\n"
+    );
+
+    // -a with a missing file reports GNU's wording without the Rust suffix.
+    let o = run_xargs(&s(&["-a", "/no/such/rf-input-file", "echo"]), b"");
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.starts_with("xargs: Cannot open input file '/no/such/rf-input-file': "),
+        "stderr={err}"
+    );
+    assert!(!err.contains("os error"), "stderr={err}");
+    if cfg!(unix) {
+        assert_eq!(
+            err.as_ref(),
+            "xargs: Cannot open input file '/no/such/rf-input-file': No such file or directory\n"
+        );
+    }
+
+    // A missing command is reported once in GNU's strerror wording.
+    let o = run_xargs(&s(&["no-such-command-xyz"]), b"a\n");
+    assert_eq!(o.status.code(), Some(127));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.starts_with("xargs: no-such-command-xyz: "),
+        "stderr={err}"
+    );
+    assert!(!err.contains("os error"), "stderr={err}");
+    if cfg!(unix) {
+        assert_eq!(
+            err.as_ref(),
+            "xargs: no-such-command-xyz: No such file or directory\n"
+        );
+    }
+}
+
+#[test]
+fn xargs_delimiter_escapes() {
+    for (delim, input) in [
+        ("\\t", &b"a\tb"[..]),
+        ("\\n", &b"a\nb"[..]),
+        ("\\x3a", &b"a:b"[..]),
+        ("\\72", &b"a:b"[..]),
+        ("\\x000a", &b"a\nb"[..]),
+        ("\\\\", &b"a\\b"[..]),
+    ] {
+        let mut args = s(&["-d", delim, "-n", "1"]);
+        args.extend(echo_cmd());
+        let o = run_xargs(&args, input);
+        assert!(
+            o.status.success(),
+            "delim={delim} stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(out_lines(&o), vec!["a", "b"], "delim={delim}");
+    }
+
+    // A bare \x is NUL, so it splits a NUL-separated input.
+    let mut args = s(&["-d", "\\x", "-n", "1"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a\0b");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a", "b"]);
+
+    // Invalid delimiters are fatal and use GNU's wording.
+    for (delim, want) in [
+        (
+            "",
+            "xargs: Invalid input delimiter specification : the delimiter must be either a single character or an escape sequence starting with \\.\n",
+        ),
+        (
+            "ab",
+            "xargs: Invalid input delimiter specification ab: the delimiter must be either a single character or an escape sequence starting with \\.\n",
+        ),
+        (
+            "\\q",
+            "xargs: Invalid escape sequence \\q in input delimiter specification.\n",
+        ),
+        (
+            "\\x100",
+            "xargs: Invalid escape sequence \\x100 in input delimiter specification; character values must not exceed ff.\n",
+        ),
+        (
+            "\\777",
+            "xargs: Invalid escape sequence \\777 in input delimiter specification; character values must not exceed 377.\n",
+        ),
+        (
+            "\\xZZ",
+            "xargs: Invalid escape sequence \\xZZ in input delimiter specification; trailing characters ZZ not recognised.\n",
+        ),
+        (
+            "\\0x",
+            "xargs: Invalid escape sequence \\0x in input delimiter specification; trailing characters x not recognised.\n",
+        ),
+    ] {
+        let o = run_xargs(&s(&["-d", delim, "-n", "1"]), b"a:b");
+        assert_eq!(o.status.code(), Some(1), "delim={delim}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr).as_ref(),
+            want,
+            "delim={delim}"
+        );
+    }
 }
 
 #[test]
@@ -3141,12 +3623,14 @@ fn find_ok_prompt_yesno_and_plus_rejected() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        // Tolerate EPIPE when find exits before consuming all answers.
+        if let Err(e) = child.stdin.as_mut().unwrap().write_all(input.as_bytes()) {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "failed writing stdin: {e}"
+            );
+        }
         child.wait_with_output().unwrap()
     };
     let path = t.s("a.txt");

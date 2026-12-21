@@ -16,7 +16,7 @@ use std::thread;
 const DEFAULT_MAX_CHARS: usize = 131_072;
 const POSIX_ARG_MAX_MIN: usize = 4096;
 const POSIX_ARG_MAX_HEADROOM: usize = 2048;
-const MAX_PROC_MAX: usize = 2_147_483_647;
+const MAX_PROC_MAX: i64 = 2_147_483_647;
 
 #[cfg(unix)]
 extern "C" {
@@ -192,16 +192,20 @@ pub struct Token {
     /// A physical line ending in blank characters is continued on the next
     /// physical line by GNU xargs, so its trailing token does not count.
     pub counts_line: bool,
+    /// Number of input bytes GNU stores in its line buffer for this token
+    /// (before NUL truncation); used for the `-s` read-buffer limit.
+    pub stored_len: usize,
 }
 
 impl Token {
-    fn new(bytes: Vec<u8>, at_line_end: bool, counts_line: bool) -> Self {
+    fn new(bytes: Vec<u8>, at_line_end: bool, counts_line: bool, stored_len: usize) -> Self {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         Token {
             text,
             bytes,
             at_line_end,
             counts_line,
+            stored_len,
         }
     }
 }
@@ -247,95 +251,236 @@ Exit status: 0 ok; 123 if any invocation exited 1-125; 124 if an invocation
 exited 255; 125 if killed by a signal; 126 if COMMAND cannot be run;
 127 if COMMAND is not found; 1 for other errors.";
 
-fn parse_usize(name: &str, val: &str) -> Result<usize, String> {
-    val.parse::<usize>()
-        .map_err(|_| format!("invalid number `{val}' for {name}"))
+/// Parse diagnostics: `hint` controls whether GNU's `Try 'xargs --help' ...`
+/// usage line follows the message (getopt errors print it, `die` errors do not).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CliError {
+    msg: String,
+    hint: bool,
 }
 
-fn parse_delim(name: &str, val: &str) -> Result<u8, String> {
+impl CliError {
+    fn usage(msg: impl Into<String>) -> Self {
+        CliError {
+            msg: msg.into(),
+            hint: true,
+        }
+    }
+    fn die(msg: impl Into<String>) -> Self {
+        CliError {
+            msg: msg.into(),
+            hint: false,
+        }
+    }
+}
+
+/// GNU xargs `parse_num`: strtol-style base-10 parsing with clamp/usage
+/// diagnostics. Non-fatal range violations print a warning and clamp.
+fn parse_num(
+    raw: &str,
+    option: char,
+    min: i64,
+    max: Option<i64>,
+    fatal: bool,
+) -> Result<usize, CliError> {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let digits_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits_start || i != b.len() {
+        return Err(CliError::usage(format!(
+            "invalid number \"{raw}\" for -{option} option"
+        )));
+    }
+    let mut acc: i128 = 0;
+    for &d in &b[digits_start..i] {
+        acc = acc * 10 + (d - b'0') as i128;
+        if acc > i64::MAX as i128 + 1 {
+            acc = i64::MAX as i128 + 1;
+        }
+    }
+    let val = if neg { -acc } else { acc };
+    let val = val.clamp(i64::MIN as i128, i64::MAX as i128);
+    if val < min as i128 {
+        let msg = format!("value {raw} for -{option} option should be >= {min}");
+        if fatal {
+            return Err(CliError::usage(msg));
+        }
+        eprintln!("xargs: {msg}");
+        return Ok(min as usize);
+    }
+    if let Some(max) = max {
+        if val > max as i128 {
+            let msg = format!("value {raw} for -{option} option should be <= {max}");
+            if fatal {
+                return Err(CliError::usage(msg));
+            }
+            eprintln!("xargs: {msg}");
+            return Ok(max as usize);
+        }
+    }
+    Ok(val as usize)
+}
+
+/// C `strtoul` subset used by GNU's octal/hex delimiter escapes. Returns the
+/// value and the index of the first unconsumed byte (`0` when no digits).
+fn c_strtoul(s: &[u8], base: u32) -> (u64, usize) {
+    let mut i = 0usize;
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+        neg = s[i] == b'-';
+        i += 1;
+    }
+    if base == 16 && i + 1 < s.len() && s[i] == b'0' && (s[i + 1] == b'x' || s[i + 1] == b'X') {
+        i += 2;
+    }
+    let digits_start = i;
+    let mut val: u64 = 0;
+    let mut overflow = false;
+    while i < s.len() {
+        let d = match s[i] {
+            b'0'..=b'9' => (s[i] - b'0') as u32,
+            b'a'..=b'f' => (s[i] - b'a' + 10) as u32,
+            b'A'..=b'F' => (s[i] - b'A' + 10) as u32,
+            _ => break,
+        };
+        if d >= base {
+            break;
+        }
+        val = match val
+            .checked_mul(base as u64)
+            .and_then(|v| v.checked_add(d as u64))
+        {
+            Some(v) => v,
+            None => {
+                overflow = true;
+                u64::MAX
+            }
+        };
+        i += 1;
+    }
+    if i == digits_start {
+        return (0, 0);
+    }
+    if overflow {
+        val = u64::MAX;
+    }
+    if neg {
+        val = val.wrapping_neg();
+    }
+    (val, i)
+}
+
+/// GNU `get_char_oct_or_hex_escape` diagnostics for `-d` escapes.
+fn parse_oct_or_hex_escape(s: &[u8]) -> Result<u8, CliError> {
+    let s_str = String::from_utf8_lossy(s).into_owned();
+    let (base, p_start, is_hex) = if s[1] == b'x' {
+        (16u32, 2usize, true)
+    } else if s[1].is_ascii_digit() {
+        (8u32, 1usize, false)
+    } else {
+        return Err(CliError::die(format!(
+            "Invalid escape sequence {s_str} in input delimiter specification."
+        )));
+    };
+    let (val, consumed) = c_strtoul(&s[p_start..], base);
+    if val > u8::MAX as u64 {
+        let max = if is_hex { "ff" } else { "377" };
+        return Err(CliError::die(format!(
+            "Invalid escape sequence {s_str} in input delimiter specification; character values must not exceed {max}."
+        )));
+    }
+    let end = p_start + consumed;
+    if end < s.len() {
+        let trailing = String::from_utf8_lossy(&s[end..]).into_owned();
+        return Err(CliError::die(format!(
+            "Invalid escape sequence {s_str} in input delimiter specification; trailing characters {trailing} not recognised."
+        )));
+    }
+    Ok(val as u8)
+}
+
+/// Parse GNU xargs `-d` delimiter specifications with GNU diagnostics.
+fn parse_delim(val: &str) -> Result<u8, CliError> {
     let bytes = val.as_bytes();
     if bytes.len() == 1 {
         return Ok(bytes[0]);
     }
-    if let Some(hex) = val.strip_prefix("\\x") {
-        if !hex.is_empty() && hex.len() <= 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                return Ok(v);
-            }
+    if bytes.first() == Some(&b'\\') && bytes.len() >= 2 {
+        match bytes[1] {
+            b'a' => return Ok(0x07),
+            b'b' => return Ok(0x08),
+            b'f' => return Ok(0x0c),
+            b'n' => return Ok(b'\n'),
+            b'r' => return Ok(b'\r'),
+            b't' => return Ok(b'\t'),
+            b'v' => return Ok(0x0b),
+            b'\\' => return Ok(b'\\'),
+            _ => return parse_oct_or_hex_escape(bytes),
         }
-        return Err(format!("invalid delimiter `{val}' for {name}"));
     }
-    if let Some(rest) = val.strip_prefix('\\') {
-        return match rest {
-            "n" => Ok(b'\n'),
-            "t" => Ok(b'\t'),
-            "0" => Ok(0),
-            "r" => Ok(b'\r'),
-            // \NNN is an octal character code (GNU xargs); \0 also lands here for "00".."077".
-            _ if !rest.is_empty()
-                && rest.len() <= 3
-                && rest.bytes().all(|b| (b'0'..=b'7').contains(&b)) =>
-            {
-                u8::from_str_radix(rest, 8)
-                    .map_err(|_| format!("invalid delimiter `{val}' for {name}"))
-            }
-            _ => Err(format!("invalid delimiter `{val}' for {name}")),
-        };
-    }
-    Err(format!(
-        "invalid delimiter `{val}' for {name} (must be a single character)"
-    ))
+    Err(CliError::die(format!(
+        "Invalid input delimiter specification {val}: the delimiter must be either a single character or an escape sequence starting with \\."
+    )))
 }
 
-/// Parse command-line arguments into options + command vector.
-fn warn_exclusive(prev: &str, new: &str) {
+fn warn_exclusive(option: &str, offending: &str) {
     eprintln!(
-        "xargs: warning: options {prev} and {new} are mutually exclusive, ignoring previous {prev} value"
+        "xargs: warning: options {offending} and {option} are mutually exclusive, ignoring previous {offending} value"
     );
 }
 
 fn set_replace(o: &mut XargsOptions, v: String) {
     if o.max_args.is_some() {
-        warn_exclusive("--max-args", "--replace/-I/-i");
+        warn_exclusive("--replace/-I/-i", "--max-args");
         o.max_args = None;
     }
     if o.max_lines.is_some() {
-        warn_exclusive("--max-lines", "--replace/-I/-i");
+        warn_exclusive("--replace/-I/-i", "--max-lines");
         o.max_lines = None;
     }
     o.replace_str = Some(v);
 }
 
-fn set_max_args(o: &mut XargsOptions, n: usize) -> Result<(), String> {
-    if n == 0 {
-        return Err("value 0 for -n is invalid".to_string());
-    }
-    if o.replace_str.is_some() {
-        warn_exclusive("--replace", "--max-args/-n");
-        o.replace_str = None;
-    }
+fn set_max_args(o: &mut XargsOptions, n: usize) {
     if o.max_lines.is_some() {
-        warn_exclusive("--max-lines", "--max-args/-n");
+        warn_exclusive("--max-args/-n", "--max-lines");
         o.max_lines = None;
     }
-    o.max_args = Some(n);
-    Ok(())
-}
-
-fn set_max_lines(o: &mut XargsOptions, n: usize) -> Result<(), String> {
-    if n == 0 {
-        return Err("value 0 for -L is invalid".to_string());
-    }
     if o.replace_str.is_some() {
-        warn_exclusive("--replace", "--max-lines/-L");
+        if n == 1 {
+            // GNU ignores `-n 1` when it follows -I/-i (sv.gnu.org/patch/?1500).
+            return;
+        }
+        warn_exclusive("--max-args/-n", "--replace");
         o.replace_str = None;
     }
+    o.max_args = Some(n);
+}
+
+fn set_max_lines(o: &mut XargsOptions, n: usize, label: &str) {
     if o.max_args.is_some() {
-        warn_exclusive("--max-args", "--max-lines/-L");
+        warn_exclusive(label, "--max-args");
         o.max_args = None;
     }
+    if o.replace_str.is_some() {
+        warn_exclusive(label, "--replace");
+        o.replace_str = None;
+    }
     o.max_lines = Some(n);
-    Ok(())
 }
 
 /// Parsed command line with raw byte views alongside the public lossy options.
@@ -352,13 +497,22 @@ fn lossy_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn next_raw_arg(args: &[Arg], i: &mut usize, name: &str) -> Result<Vec<u8>, String> {
+fn next_short_arg(args: &[Arg], i: &mut usize, c: u8) -> Result<Vec<u8>, CliError> {
     *i += 1;
     args.get(*i)
         .map(|a| a.as_bytes().to_vec())
-        .ok_or_else(|| format!("option `{name}' requires an argument"))
+        .ok_or_else(|| CliError::usage(format!("option requires an argument -- '{}'", c as char)))
 }
 
+fn next_long_arg(args: &[Arg], i: &mut usize, canon: &str) -> Result<Vec<u8>, CliError> {
+    *i += 1;
+    args.get(*i)
+        .map(|a| a.as_bytes().to_vec())
+        .ok_or_else(|| CliError::usage(format!("option '{canon}' requires an argument")))
+}
+
+// Same order as GNU xargs 4.8 `longopts[]`: getopt_long lists ambiguous
+// prefix possibilities in this order.
 const LONG_OPTIONS: &[&str] = &[
     "--null",
     "--arg-file",
@@ -368,20 +522,38 @@ const LONG_OPTIONS: &[&str] = &[
     "--max-lines",
     "--max-args",
     "--open-tty",
-    "--max-procs",
     "--interactive",
-    "--process-slot-var",
     "--no-run-if-empty",
     "--max-chars",
-    "--show-limits",
     "--verbose",
+    "--show-limits",
     "--exit",
-    "--help",
+    "--max-procs",
+    "--process-slot-var",
     "--version",
+    "--help",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LongArg {
+    None,
+    Required,
+    Optional,
+}
+
+fn long_arg_kind(canon: &str) -> LongArg {
+    match canon {
+        "--eof" | "--replace" | "--max-lines" => LongArg::Optional,
+        "--arg-file" | "--delimiter" | "--max-args" | "--max-chars" | "--max-procs"
+        | "--process-slot-var" => LongArg::Required,
+        _ => LongArg::None,
+    }
+}
+
 /// Resolve an exact long option or an unambiguous GNU `getopt_long` prefix.
-fn resolve_long_option(name: &str) -> Result<&'static str, String> {
+/// `display` is the full argv token (including any `=value`) used in
+/// getopt_long diagnostics.
+fn resolve_long_option(name: &str, display: &str) -> Result<&'static str, CliError> {
     if let Some(exact) = LONG_OPTIONS.iter().find(|&&opt| opt == name) {
         return Ok(exact);
     }
@@ -391,18 +563,30 @@ fn resolve_long_option(name: &str) -> Result<&'static str, String> {
         .filter(|opt| opt.starts_with(name));
     match (matches.next(), matches.next()) {
         (Some(opt), None) => Ok(opt),
-        (Some(_), Some(_)) => Err(format!("option `{name}' is ambiguous")),
-        _ => Err(format!("unrecognized option `{name}'")),
+        (Some(_), Some(_)) => {
+            let list = LONG_OPTIONS
+                .iter()
+                .copied()
+                .filter(|opt| opt.starts_with(name))
+                .map(|opt| format!("'{opt}'"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Err(CliError::usage(format!(
+                "option '{display}' is ambiguous; possibilities: {list}"
+            )))
+        }
+        _ => Err(CliError::usage(format!("unrecognized option '{display}'"))),
     }
 }
 
-fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
+fn parse_cli_raw(args: &[Arg]) -> Result<Cli, CliError> {
     let mut o = XargsOptions::default();
     let mut cmd: Vec<Arg> = Vec::new();
     let mut raw_input: Option<Arg> = None;
     let mut raw_replace: Option<Arg> = None;
     let mut raw_eof: Option<Arg> = None;
     let mut raw_slot: Option<Arg> = None;
+    let posix_max: Option<i64> = compute_exec_limits().map(|l| l.posix_arg_size_max as i64);
     let mut i = 0usize;
     let mut only_positional = false;
     while i < args.len() {
@@ -426,253 +610,218 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
             continue;
         }
         let lossy = a.to_lossy();
-        // Clustered short options such as -0rt, -rn2, -I{} or -P0.
-        if !bytes.starts_with(b"--") && bytes.len() > 2 {
-            let mut j = 1usize;
-            while j < bytes.len() {
-                let c = bytes[j];
-                let rest = &bytes[j + 1..];
-                match c {
-                    b'0' => o.null = true,
-                    b'r' => o.no_run_if_empty = true,
-                    b't' => o.verbose = true,
-                    b'x' => o.exit_if_size = true,
-                    b'o' => o.open_tty = true,
-                    b'p' => {
-                        o.interactive = true;
-                        o.verbose = true;
-                    }
-                    b'e' => {
-                        if rest.is_empty() {
-                            o.eof_str = None;
-                            raw_eof = None;
-                        } else {
-                            raw_eof = Some(Arg::from_bytes(rest.to_vec()));
-                            o.eof_str = Some(lossy_bytes(rest));
-                            break;
-                        }
-                    }
-                    b'i' => {
-                        let v = if rest.is_empty() {
-                            b"{}".to_vec()
-                        } else {
-                            rest.to_vec()
-                        };
-                        raw_replace = Some(Arg::from_bytes(v.clone()));
-                        set_replace(&mut o, lossy_bytes(&v));
-                        break;
-                    }
-                    b'l' => {
-                        let v = if rest.is_empty() {
-                            "1".to_string()
-                        } else {
-                            lossy_bytes(rest)
-                        };
-                        let n = parse_usize("-l", &v)?;
-                        set_max_lines(&mut o, n)?;
-                        break;
-                    }
-                    b'a' | b'd' | b'E' | b'I' | b'L' | b'n' | b'P' | b's' => {
-                        let owned = if rest.is_empty() {
-                            next_raw_arg(args, &mut i, &format!("-{}", c as char))?
-                        } else {
-                            rest.to_vec()
-                        };
-                        let v = lossy_bytes(&owned);
-                        match c {
-                            b'a' => {
-                                raw_input = Some(Arg::from_bytes(owned));
-                                o.input_file = Some(v);
-                            }
-                            b'd' => {
-                                o.delimiter = Some(parse_delim("-d", &v)?);
-                                o.null = o.delimiter == Some(0);
-                            }
-                            b'E' => {
-                                if owned.is_empty() {
-                                    o.eof_str = None;
-                                    raw_eof = None;
-                                } else {
-                                    raw_eof = Some(Arg::from_bytes(owned));
-                                    o.eof_str = Some(v);
-                                }
-                            }
-                            b'I' => {
-                                raw_replace = Some(Arg::from_bytes(owned));
-                                set_replace(&mut o, v);
-                            }
-                            b'L' => {
-                                let n = parse_usize("-L", &v)?;
-                                set_max_lines(&mut o, n)?;
-                            }
-                            b'n' => {
-                                let n = parse_usize("-n", &v)?;
-                                set_max_args(&mut o, n)?;
-                            }
-                            b'P' => {
-                                let n = parse_usize("-P", &v)?;
-                                // GNU treats 0 as "as many processes as possible".
-                                o.max_procs = if n == 0 { usize::MAX } else { n };
-                            }
-                            b's' => {
-                                let n = parse_usize("-s", &v)?;
-                                if n == 0 {
-                                    return Err("value 0 for -s is invalid".to_string());
-                                }
-                                o.max_chars = n;
-                            }
-                            _ => unreachable!(),
-                        }
-                        break;
-                    }
-                    _ => return Err(format!("unrecognized option `{lossy}'")),
+        if bytes.starts_with(b"--") {
+            let (name_bytes, attached): (&[u8], Option<&[u8]>) =
+                match bytes.iter().position(|&b| b == b'=') {
+                    Some(eq) => (&bytes[..eq], Some(&bytes[eq + 1..])),
+                    None => (bytes, None),
+                };
+            let name_str = std::str::from_utf8(name_bytes)
+                .map_err(|_| CliError::usage(format!("unrecognized option '{lossy}'")))?;
+            let canon = resolve_long_option(name_str, &lossy)?;
+            let kind = long_arg_kind(canon);
+            if kind == LongArg::None && attached.is_some() {
+                return Err(CliError::usage(format!(
+                    "option '{canon}' doesn't allow an argument"
+                )));
+            }
+            let value: Option<Vec<u8>> = match kind {
+                LongArg::None => None,
+                LongArg::Required => Some(match attached {
+                    Some(v) => v.to_vec(),
+                    None => next_long_arg(args, &mut i, canon)?,
+                }),
+                LongArg::Optional => attached.map(|v| v.to_vec()),
+            };
+            match canon {
+                "--null" => o.null = true,
+                "--open-tty" => o.open_tty = true,
+                "--interactive" => {
+                    o.interactive = true;
+                    o.verbose = true;
                 }
-                j += 1;
+                "--no-run-if-empty" => o.no_run_if_empty = true,
+                "--verbose" => o.verbose = true,
+                "--show-limits" => o.show_limits = true,
+                "--exit" => o.exit_if_size = true,
+                "--help" => o.help = true,
+                "--version" => o.version = true,
+                "--arg-file" => {
+                    let v = value.unwrap_or_default();
+                    raw_input = Some(Arg::from_bytes(v.clone()));
+                    o.input_file = Some(lossy_bytes(&v));
+                }
+                "--delimiter" => {
+                    let v = lossy_bytes(&value.unwrap_or_default());
+                    let d = parse_delim(&v)?;
+                    o.delimiter = Some(d);
+                    o.null = d == 0;
+                }
+                "--max-args" => {
+                    let v = lossy_bytes(&value.unwrap_or_default());
+                    let n = parse_num(&v, 'n', 1, None, true)?;
+                    set_max_args(&mut o, n);
+                }
+                "--max-chars" => {
+                    let v = lossy_bytes(&value.unwrap_or_default());
+                    let n = parse_num(&v, 's', 1, posix_max, false)?;
+                    o.max_chars = n;
+                }
+                "--max-procs" => {
+                    let v = lossy_bytes(&value.unwrap_or_default());
+                    let n = parse_num(&v, 'P', 0, Some(MAX_PROC_MAX), true)?;
+                    // GNU treats 0 as "as many processes as possible".
+                    o.max_procs = if n == 0 { usize::MAX } else { n };
+                }
+                "--process-slot-var" => {
+                    let v = value.unwrap_or_default();
+                    if v.contains(&b'=') {
+                        return Err(CliError::die(
+                            "option --process-slot-var may not be set to a value which includes `='",
+                        ));
+                    }
+                    if v.is_empty() {
+                        return Err(CliError::die(
+                            "failed to unset environment variable : Invalid argument",
+                        ));
+                    }
+                    o.slot_var = Some(lossy_bytes(&v));
+                    raw_slot = Some(Arg::from_bytes(v));
+                }
+                "--eof" => match value {
+                    Some(v) if !v.is_empty() => {
+                        o.eof_str = Some(lossy_bytes(&v));
+                        raw_eof = Some(Arg::from_bytes(v));
+                    }
+                    _ => {
+                        o.eof_str = None;
+                        raw_eof = None;
+                    }
+                },
+                "--replace" => {
+                    // GNU `--replace[=R]`: only `--replace=R` sets R; bare
+                    // `--replace` uses `{}` and leaves the next argv as COMMAND.
+                    let v = value.unwrap_or_else(|| b"{}".to_vec());
+                    raw_replace = Some(Arg::from_bytes(v.clone()));
+                    set_replace(&mut o, lossy_bytes(&v));
+                }
+                "--max-lines" => {
+                    // GNU maps --max-lines to the optional-argument `-l`.
+                    let n = match value {
+                        Some(v) => parse_num(&lossy_bytes(&v), 'l', 1, None, true)?,
+                        None => 1,
+                    };
+                    set_max_lines(&mut o, n, "--max-lines/-l");
+                }
+                other => return Err(CliError::usage(format!("unrecognized option '{other}'"))),
             }
             i += 1;
             continue;
         }
-        let (name_bytes, attached): (&[u8], Option<&[u8]>) = if bytes.starts_with(b"--") {
-            match bytes.iter().position(|&b| b == b'=') {
-                Some(eq) => (&bytes[..eq], Some(&bytes[eq + 1..])),
-                None => (bytes, None),
-            }
-        } else {
-            (bytes, None)
-        };
-        let name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s,
-            Err(_) => return Err(format!("unrecognized option `{lossy}'")),
-        };
-        let name = if name.starts_with("--") {
-            resolve_long_option(name)?
-        } else {
-            name
-        };
-        let raw_value =
-            |attached: Option<&[u8]>, i: &mut usize, name: &str| -> Result<Vec<u8>, String> {
-                match attached {
-                    Some(v) => Ok(v.to_vec()),
-                    None => next_raw_arg(args, i, name),
+        // Clustered short options such as -0rt, -rn2, -I{} or -P0.
+        let mut j = 1usize;
+        while j < bytes.len() {
+            let c = bytes[j];
+            let rest = &bytes[j + 1..];
+            match c {
+                b'0' => o.null = true,
+                b'r' => o.no_run_if_empty = true,
+                b't' => o.verbose = true,
+                b'x' => o.exit_if_size = true,
+                b'o' => o.open_tty = true,
+                b'p' => {
+                    o.interactive = true;
+                    o.verbose = true;
                 }
-            };
-        match name {
-            "-0" | "--null" => o.null = true,
-            "-r" | "--no-run-if-empty" => o.no_run_if_empty = true,
-            "-t" | "--verbose" => o.verbose = true,
-            "-x" | "--exit" => o.exit_if_size = true,
-            "-o" | "--open-tty" => o.open_tty = true,
-            "-p" | "--interactive" => {
-                o.interactive = true;
-                o.verbose = true;
-            }
-            "--show-limits" => o.show_limits = true,
-            "--help" => o.help = true,
-            "--version" => o.version = true,
-            "-a" | "--arg-file" => {
-                let v = raw_value(attached, &mut i, name)?;
-                raw_input = Some(Arg::from_bytes(v.clone()));
-                o.input_file = Some(lossy_bytes(&v));
-            }
-            "-d" | "--delimiter" => {
-                let v = raw_value(attached, &mut i, name)?;
-                let v = lossy_bytes(&v);
-                o.delimiter = Some(parse_delim(name, &v)?);
-                o.null = o.delimiter == Some(0);
-            }
-            "-E" => {
-                let v = raw_value(attached, &mut i, name)?;
-                if v.is_empty() {
-                    o.eof_str = None;
-                    raw_eof = None;
-                } else {
-                    o.eof_str = Some(lossy_bytes(&v));
-                    raw_eof = Some(Arg::from_bytes(v));
+                b'e' => {
+                    if rest.is_empty() {
+                        o.eof_str = None;
+                        raw_eof = None;
+                    } else {
+                        raw_eof = Some(Arg::from_bytes(rest.to_vec()));
+                        o.eof_str = Some(lossy_bytes(rest));
+                    }
+                    break;
+                }
+                b'i' => {
+                    let v = if rest.is_empty() {
+                        b"{}".to_vec()
+                    } else {
+                        rest.to_vec()
+                    };
+                    raw_replace = Some(Arg::from_bytes(v.clone()));
+                    set_replace(&mut o, lossy_bytes(&v));
+                    break;
+                }
+                b'l' => {
+                    let owned = if rest.is_empty() {
+                        b"1".to_vec()
+                    } else {
+                        rest.to_vec()
+                    };
+                    let n = parse_num(&lossy_bytes(&owned), 'l', 1, None, true)?;
+                    set_max_lines(&mut o, n, "--max-lines/-l");
+                    break;
+                }
+                b'a' | b'd' | b'E' | b'I' | b'L' | b'n' | b'P' | b's' => {
+                    let owned = if rest.is_empty() {
+                        next_short_arg(args, &mut i, c)?
+                    } else {
+                        rest.to_vec()
+                    };
+                    let v = lossy_bytes(&owned);
+                    match c {
+                        b'a' => {
+                            raw_input = Some(Arg::from_bytes(owned));
+                            o.input_file = Some(v);
+                        }
+                        b'd' => {
+                            let d = parse_delim(&v)?;
+                            o.delimiter = Some(d);
+                            o.null = d == 0;
+                        }
+                        b'E' => {
+                            if owned.is_empty() {
+                                o.eof_str = None;
+                                raw_eof = None;
+                            } else {
+                                raw_eof = Some(Arg::from_bytes(owned));
+                                o.eof_str = Some(v);
+                            }
+                        }
+                        b'I' => {
+                            raw_replace = Some(Arg::from_bytes(owned));
+                            set_replace(&mut o, v);
+                        }
+                        b'L' => {
+                            let n = parse_num(&v, 'L', 1, None, true)?;
+                            set_max_lines(&mut o, n, "-L");
+                        }
+                        b'n' => {
+                            let n = parse_num(&v, 'n', 1, None, true)?;
+                            set_max_args(&mut o, n);
+                        }
+                        b'P' => {
+                            let n = parse_num(&v, 'P', 0, Some(MAX_PROC_MAX), true)?;
+                            // GNU treats 0 as "as many processes as possible".
+                            o.max_procs = if n == 0 { usize::MAX } else { n };
+                        }
+                        b's' => {
+                            let n = parse_num(&v, 's', 1, posix_max, false)?;
+                            o.max_chars = n;
+                        }
+                        _ => unreachable!(),
+                    }
+                    break;
+                }
+                _ => {
+                    return Err(CliError::usage(format!(
+                        "invalid option -- '{}'",
+                        c as char
+                    )))
                 }
             }
-            "--eof" => {
-                // GNU `--eof[=END]`: the optional argument is only recognized
-                // after `=`; bare `--eof` clears the logical EOF string.
-                let v = attached.map(|v| v.to_vec()).unwrap_or_default();
-                if v.is_empty() {
-                    o.eof_str = None;
-                    raw_eof = None;
-                } else {
-                    o.eof_str = Some(lossy_bytes(&v));
-                    raw_eof = Some(Arg::from_bytes(v));
-                }
-            }
-            "-e" => {
-                o.eof_str = None;
-                raw_eof = None;
-            }
-            "-n" | "--max-args" => {
-                let v = lossy_bytes(&raw_value(attached, &mut i, name)?);
-                let n = parse_usize(name, &v)?;
-                set_max_args(&mut o, n)?;
-            }
-            "-L" | "--max-lines" => {
-                let v = lossy_bytes(&raw_value(attached, &mut i, name)?);
-                let n = parse_usize(name, &v)?;
-                set_max_lines(&mut o, n)?;
-            }
-            "-l" => {
-                let v = match attached {
-                    Some(v) => lossy_bytes(v),
-                    None => "1".to_string(),
-                };
-                let n = parse_usize(name, &v)?;
-                set_max_lines(&mut o, n)?;
-            }
-            "-P" | "--max-procs" => {
-                let v = lossy_bytes(&raw_value(attached, &mut i, name)?);
-                let n = parse_usize(name, &v)?;
-                // GNU treats 0 as "as many processes as possible".
-                o.max_procs = if n == 0 { usize::MAX } else { n };
-            }
-            "--process-slot-var" => {
-                let v = raw_value(attached, &mut i, name)?;
-                if v.is_empty() {
-                    return Err(
-                        "option `--process-slot-var' requires a non-empty variable name"
-                            .to_string(),
-                    );
-                }
-                o.slot_var = Some(lossy_bytes(&v));
-                raw_slot = Some(Arg::from_bytes(v));
-            }
-            "-s" | "--max-chars" => {
-                let v = lossy_bytes(&raw_value(attached, &mut i, name)?);
-                let n = parse_usize(name, &v)?;
-                if n == 0 {
-                    return Err("value 0 for -s is invalid".to_string());
-                }
-                o.max_chars = n;
-            }
-            "-I" => {
-                let v = raw_value(attached, &mut i, name)?;
-                raw_replace = Some(Arg::from_bytes(v.clone()));
-                set_replace(&mut o, lossy_bytes(&v));
-            }
-            "--replace" => {
-                // GNU `--replace[=R]`: only `--replace=R` sets R; bare
-                // `--replace` uses `{}` and leaves the next argv as COMMAND.
-                let v = match attached {
-                    Some(v) => v.to_vec(),
-                    None => b"{}".to_vec(),
-                };
-                raw_replace = Some(Arg::from_bytes(v.clone()));
-                set_replace(&mut o, lossy_bytes(&v));
-            }
-            "-i" => {
-                let v = match attached {
-                    Some(v) => v.to_vec(),
-                    None => b"{}".to_vec(),
-                };
-                raw_replace = Some(Arg::from_bytes(v.clone()));
-                set_replace(&mut o, lossy_bytes(&v));
-            }
-            other => return Err(format!("unrecognized option `{other}'")),
+            j += 1;
         }
         i += 1;
     }
@@ -694,7 +843,7 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
     })
 }
 
-fn parse_args_os(args: &[OsString]) -> Result<Cli, String> {
+fn parse_args_os(args: &[OsString]) -> Result<Cli, CliError> {
     let raw: Vec<Arg> = args.iter().cloned().map(Arg::from_os_string).collect();
     parse_cli_raw(&raw)
 }
@@ -705,7 +854,7 @@ fn parse_args_os(args: &[OsString]) -> Result<Cli, String> {
 /// public string-based API for callers and tests.
 pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String> {
     let os: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let cli = parse_args_os(&os)?;
+    let cli = parse_args_os(&os).map_err(|e| e.msg)?;
     Ok((cli.opts, cli.cmd.iter().map(Arg::to_lossy).collect()))
 }
 
@@ -713,7 +862,7 @@ pub fn parse_args(args: &[String]) -> Result<(XargsOptions, Vec<String>), String
 pub fn tokenize(input: &[u8], opts: &XargsOptions) -> Result<Vec<Token>, String> {
     let eof = opts.eof_str.as_deref().map(str::as_bytes);
     let replace = opts.replace_str.as_deref().map(str::as_bytes);
-    let (tokens, error) = tokenize_partial_raw(input, opts, eof, replace);
+    let (tokens, error) = tokenize_partial_raw(input, opts, eof, replace, None);
     match error {
         Some(e) => Err(e),
         None => Ok(tokens),
@@ -723,25 +872,39 @@ pub fn tokenize(input: &[u8], opts: &XargsOptions) -> Result<Vec<Token>, String>
 /// Tokenize while retaining tokens completed before a syntax error, so the
 /// caller can mimic GNU xargs executing them before dying. `eof`/`replace`
 /// carry the raw command-line bytes so non-UTF-8 values work on Unix.
+/// `limit` bounds how many bytes one item may occupy in GNU's line buffer
+/// (`arg_max - initial_arg_cost - 1`); exceeding it raises "argument line too
+/// long" while keeping earlier tokens.
 fn tokenize_partial_raw(
     input: &[u8],
     opts: &XargsOptions,
     eof: Option<&[u8]>,
     replace: Option<&[u8]>,
+    limit: Option<isize>,
 ) -> (Vec<Token>, Option<String>) {
     if opts.null || opts.delimiter.is_some() {
         let delim = opts.delimiter.unwrap_or(0);
         let truncate_nul = delim != 0;
         let mut tokens = Vec::new();
         let mut start = 0usize;
+        let mut raw_len: isize = 0;
         for (idx, &b) in input.iter().enumerate() {
             if b == delim {
                 tokens.push(Token::new(
                     slice_bytes(&input[start..idx], truncate_nul),
                     true,
                     true,
+                    idx - start,
                 ));
                 start = idx + 1;
+                raw_len = 0;
+            } else {
+                if let Some(lim) = limit {
+                    if raw_len >= lim {
+                        return (tokens, Some("argument line too long".to_string()));
+                    }
+                }
+                raw_len += 1;
             }
         }
         if start < input.len() {
@@ -749,14 +912,15 @@ fn tokenize_partial_raw(
                 slice_bytes(&input[start..], truncate_nul),
                 true,
                 true,
+                input.len() - start,
             ));
         }
         return (tokens, None);
     }
     if replace.is_some() {
-        tokenize_replace(input, eof)
+        tokenize_replace(input, eof, limit)
     } else {
-        tokenize_default(input, eof)
+        tokenize_default(input, eof, limit)
     }
 }
 
@@ -772,7 +936,7 @@ fn token_matches_eof(tokens: &mut Vec<Token>, eof: Option<&[u8]>, token: Token) 
 fn tokenize_partial(input: &[u8], opts: &XargsOptions) -> (Vec<Token>, Option<String>) {
     let eof = opts.eof_str.as_deref().map(str::as_bytes);
     let replace = opts.replace_str.as_deref().map(str::as_bytes);
-    tokenize_partial_raw(input, opts, eof, replace)
+    tokenize_partial_raw(input, opts, eof, replace, None)
 }
 
 fn slice_bytes(raw: &[u8], truncate_nul: bool) -> Vec<u8> {
@@ -812,7 +976,11 @@ fn unmatched_quote_err(q: u8) -> String {
     )
 }
 
-fn tokenize_default(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<String>) {
+fn tokenize_default(
+    input: &[u8],
+    eof: Option<&[u8]>,
+    limit: Option<isize>,
+) -> (Vec<Token>, Option<String>) {
     let mut tokens: Vec<Token> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut item_started = false;
@@ -835,7 +1003,8 @@ fn tokenize_default(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
                 b'\n' => {
                     if item_started {
                         let counts_line = !prev_c.is_some_and(is_c_blank);
-                        let token = Token::new(buf_bytes(&buf), true, counts_line);
+                        let stored = buf.len();
+                        let token = Token::new(buf_bytes(&buf), true, counts_line, stored);
                         if token_matches_eof(&mut tokens, eof, token) {
                             stopped = true;
                             break 'input;
@@ -850,7 +1019,8 @@ fn tokenize_default(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
                 }
                 b' ' | b'\t' => {
                     if item_started {
-                        let token = Token::new(buf_bytes(&buf), false, false);
+                        let stored = buf.len();
+                        let token = Token::new(buf_bytes(&buf), false, false, stored);
                         if token_matches_eof(&mut tokens, eof, token) {
                             stopped = true;
                             break 'input;
@@ -865,17 +1035,33 @@ fn tokenize_default(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
                 0 => {
                     warn_nul_once();
                     item_started = true;
-                    buf.push(0);
+                    {
+                        if let Some(lim) = limit {
+                            if (buf.len() as isize) >= lim {
+                                error = Some("argument line too long".to_string());
+                                break 'input;
+                            }
+                        }
+                        buf.push(0);
+                    }
                 }
                 _ => {
                     item_started = true;
-                    buf.push(c);
+                    {
+                        if let Some(lim) = limit {
+                            if (buf.len() as isize) >= lim {
+                                error = Some("argument line too long".to_string());
+                                break 'input;
+                            }
+                        }
+                        buf.push(c);
+                    }
                 }
             },
             TokState::Quote(q) => {
                 if c == b'\n' {
                     error = Some(unmatched_quote_err(q));
-                    break;
+                    break 'input;
                 }
                 if c == q {
                     state = TokState::Norm;
@@ -885,7 +1071,15 @@ fn tokenize_default(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
                         warn_nul_once();
                     }
                     item_started = true;
-                    buf.push(c);
+                    {
+                        if let Some(lim) = limit {
+                            if (buf.len() as isize) >= lim {
+                                error = Some("argument line too long".to_string());
+                                break 'input;
+                            }
+                        }
+                        buf.push(c);
+                    }
                 }
             }
             TokState::Backslash => {
@@ -894,7 +1088,15 @@ fn tokenize_default(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
                     warn_nul_once();
                 }
                 item_started = true;
-                buf.push(c);
+                {
+                    if let Some(lim) = limit {
+                        if (buf.len() as isize) >= lim {
+                            error = Some("argument line too long".to_string());
+                            break 'input;
+                        }
+                    }
+                    buf.push(c);
+                }
             }
         }
     }
@@ -907,12 +1109,17 @@ fn tokenize_default(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
         }
     }
     if error.is_none() && item_started {
-        tokens.push(Token::new(buf_bytes(&buf), true, true));
+        let stored = buf.len();
+        tokens.push(Token::new(buf_bytes(&buf), true, true, stored));
     }
     (tokens, error)
 }
 
-fn tokenize_replace(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<String>) {
+fn tokenize_replace(
+    input: &[u8],
+    eof: Option<&[u8]>,
+    limit: Option<isize>,
+) -> (Vec<Token>, Option<String>) {
     let mut tokens: Vec<Token> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut line_started = false;
@@ -931,7 +1138,8 @@ fn tokenize_replace(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
             TokState::Norm => match c {
                 b'\n' => {
                     if line_started {
-                        let token = Token::new(buf_bytes(&buf), true, true);
+                        let stored = buf.len();
+                        let token = Token::new(buf_bytes(&buf), true, true, stored);
                         if token_matches_eof(&mut tokens, eof, token) {
                             stopped = true;
                             break 'input;
@@ -948,13 +1156,21 @@ fn tokenize_replace(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
                         warn_nul_once();
                     }
                     line_started = true;
-                    buf.push(c);
+                    {
+                        if let Some(lim) = limit {
+                            if (buf.len() as isize) >= lim {
+                                error = Some("argument line too long".to_string());
+                                break 'input;
+                            }
+                        }
+                        buf.push(c);
+                    }
                 }
             },
             TokState::Quote(q) => {
                 if c == b'\n' {
                     error = Some(unmatched_quote_err(q));
-                    break;
+                    break 'input;
                 }
                 if c == q {
                     state = TokState::Norm;
@@ -964,7 +1180,15 @@ fn tokenize_replace(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
                         warn_nul_once();
                     }
                     line_started = true;
-                    buf.push(c);
+                    {
+                        if let Some(lim) = limit {
+                            if (buf.len() as isize) >= lim {
+                                error = Some("argument line too long".to_string());
+                                break 'input;
+                            }
+                        }
+                        buf.push(c);
+                    }
                 }
             }
             TokState::Backslash => {
@@ -973,7 +1197,15 @@ fn tokenize_replace(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
                     warn_nul_once();
                 }
                 line_started = true;
-                buf.push(c);
+                {
+                    if let Some(lim) = limit {
+                        if (buf.len() as isize) >= lim {
+                            error = Some("argument line too long".to_string());
+                            break 'input;
+                        }
+                    }
+                    buf.push(c);
+                }
             }
         }
     }
@@ -986,7 +1218,8 @@ fn tokenize_replace(input: &[u8], eof: Option<&[u8]>) -> (Vec<Token>, Option<Str
         }
     }
     if error.is_none() && line_started {
-        tokens.push(Token::new(buf_bytes(&buf), true, true));
+        let stored = buf.len();
+        tokens.push(Token::new(buf_bytes(&buf), true, true, stored));
     }
     (tokens, error)
 }
@@ -1020,6 +1253,20 @@ fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<
     out
 }
 
+/// How the token stream ended. GNU xargs executes as it reads; when reading
+/// stops with an error, `exec_if_possible()` flushes pending arguments only in
+/// plain splitting mode (never with `-I`, and never when `-x` is in effect).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildEnd {
+    Eof,
+    Error { flush_pending: bool },
+}
+
+struct Built {
+    batches: Vec<Vec<Arg>>,
+    error: Option<String>,
+}
+
 /// Byte-preserving batch builder used by `run_os`. `replace` carries the raw
 /// `-I` pattern bytes so non-UTF-8 command-line values work on Unix.
 fn build_batches_raw(
@@ -1027,27 +1274,46 @@ fn build_batches_raw(
     opts: &XargsOptions,
     base_args: &[Arg],
     replace: Option<&[u8]>,
-) -> Result<Vec<Vec<Arg>>, String> {
+    end: BuildEnd,
+) -> Built {
     let base: Vec<Arg> = base_args.to_vec();
     let base_cost: usize = base.iter().map(arg_cost).sum();
     let mut batches: Vec<Vec<Arg>> = Vec::new();
 
     if let Some(rep) = replace {
         // One logical line per invocation; substitute rep in base_args.
-        let mut lines: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut lines: Vec<(Vec<Vec<u8>>, usize)> = Vec::new();
         let mut cur: Vec<Vec<u8>> = Vec::new();
+        let mut cur_stored = 0usize;
         for t in tokens {
             cur.push(t.bytes.clone());
+            cur_stored += t.stored_len;
             if t.at_line_end {
-                lines.push(std::mem::take(&mut cur));
+                lines.push((std::mem::take(&mut cur), cur_stored));
+                cur_stored = 0;
             }
         }
         if !cur.is_empty() {
-            lines.push(cur);
+            lines.push((cur, cur_stored));
         }
+        let cmd_cost = base.first().map(arg_cost).unwrap_or(0);
         // GNU xargs -I does not execute the command at all when no
         // non-blank input line was read (even without -r).
-        for line in lines {
+        for (line_idx, (line, stored)) in lines.into_iter().enumerate() {
+            let err = |batches: Vec<Vec<Arg>>, msg: &str| Built {
+                batches,
+                error: Some(msg.to_string()),
+            };
+            // read_line()'s buffer holds arg_max - cmd_initial_argv_chars - 1
+            // bytes; on the first line the command has not been pushed yet.
+            let offset: isize = if line_idx == 0 {
+                opts.max_chars as isize - 1
+            } else {
+                opts.max_chars as isize - cmd_cost as isize - 1
+            };
+            if stored as isize > offset {
+                return err(batches, "argument line too long");
+            }
             let mut replacement = Vec::new();
             for (i, part) in line.iter().enumerate() {
                 if i > 0 {
@@ -1055,46 +1321,60 @@ fn build_batches_raw(
                 }
                 replacement.extend_from_slice(part);
             }
+            if cmd_cost > opts.max_chars {
+                return err(
+                    batches,
+                    "cannot fit single argument within argument list size limit",
+                );
+            }
             let args: Vec<Arg> = if rep.is_empty() {
                 // GNU xargs: an empty replacement string with INITIAL-ARGS
                 // fails with "command too long"; without them the command
                 // still runs once per input line with no extra arguments.
                 if base.len() > 1 {
-                    return Err("command too long".to_string());
+                    return err(batches, "command too long");
                 }
                 base.clone()
             } else {
                 // `-I` substitutes only in INITIAL-ARGS, never in COMMAND.
                 let mut args = Vec::with_capacity(base.len());
+                let mut chars = 0usize;
                 if let Some((command, initial)) = base.split_first() {
                     args.push(command.clone());
+                    chars += cmd_cost;
                     for a in initial {
-                        args.push(Arg::from_bytes(replace_all_bytes(
-                            a.as_bytes(),
-                            rep,
-                            &replacement,
-                        )));
+                        let sub = replace_all_bytes(a.as_bytes(), rep, &replacement);
+                        // bc_do_insert() builds the substituted argument in a
+                        // buffer of arg_max - 1 bytes before it is pushed.
+                        if sub.len() + 1 >= opts.max_chars {
+                            return err(batches, "command too long");
+                        }
+                        chars += sub.len() + 1;
+                        if chars > opts.max_chars {
+                            return err(batches, "argument list too long");
+                        }
+                        args.push(Arg::from_bytes(sub));
                     }
                 }
                 args
             };
-            let cost: usize = args.iter().map(arg_cost).sum();
-            if cost > opts.max_chars {
-                return Err(format!(
-                    "command too long ({} > -s {})",
-                    cost, opts.max_chars
-                ));
-            }
             batches.push(args);
         }
-        return Ok(batches);
+        return Built {
+            batches,
+            error: None,
+        };
     }
 
     let max_args = opts.max_args;
     let max_lines = opts.max_lines;
-    // GNU implies -x when -L (or -I) is in effect; an explicit -x always
-    // sticks even if a later mutually exclusive option clears -L/-I.
-    let exit_if_size = opts.exit_if_size || replace.is_some() || max_lines.is_some();
+    let exit_if_size = opts.exit_if_size;
+    if base_cost > opts.max_chars {
+        return Built {
+            batches,
+            error: Some("cannot fit single argument within argument list size limit".to_string()),
+        };
+    }
     let mut cur: Vec<Arg> = Vec::new();
     let mut cur_cost = base_cost;
     let mut cur_lines = 0usize;
@@ -1115,36 +1395,59 @@ fn build_batches_raw(
     for t in tokens {
         let arg = Arg::from_bytes(t.bytes.clone());
         let cost = arg_cost(&arg);
-        let would_exceed_args = max_args.is_some_and(|m| cur.len() >= m);
-        let would_exceed_lines = max_lines.is_some_and(|m| cur_lines >= m);
-        let would_exceed_chars = cur_cost + cost > opts.max_chars;
-        if would_exceed_args || would_exceed_lines || would_exceed_chars {
-            if exit_if_size && would_exceed_chars && !would_exceed_args && !would_exceed_lines {
-                return Err(format!(
-                    "argument line too long: cannot fit `{}' within -s {}",
-                    t.text, opts.max_chars
-                ));
+        if cur_cost + cost > opts.max_chars {
+            if cur.is_empty() {
+                return Built {
+                    batches,
+                    error: Some(
+                        "cannot fit single argument within argument list size limit".to_string(),
+                    ),
+                };
             }
-            if cur.is_empty() && would_exceed_chars {
-                return Err(format!(
-                    "argument line too long: `{}' exceeds -s {}",
-                    t.text, opts.max_chars
-                ));
+            // `-x` only has an effect together with -n or -L (buildcmd.c),
+            // and -L implies it. Without those it is a plain flush.
+            if max_lines.is_some() || (exit_if_size && max_args.is_some()) {
+                return Built {
+                    batches,
+                    error: Some("argument list too long".to_string()),
+                };
             }
+            flush(&mut cur, &mut cur_cost, &mut cur_lines, &mut batches);
+        }
+        // GNU limits run at push time: the overflow check above happens
+        // first, then the argument-count limit, then the append.
+        if max_args.is_some_and(|m| cur.len() >= m) {
             flush(&mut cur, &mut cur_cost, &mut cur_lines, &mut batches);
         }
         cur.push(arg);
         cur_cost += cost;
+        if max_args.is_some_and(|m| cur.len() == m) {
+            flush(&mut cur, &mut cur_cost, &mut cur_lines, &mut batches);
+        }
         if t.counts_line {
             cur_lines += 1;
+            if max_lines.is_some_and(|m| cur_lines == m) {
+                flush(&mut cur, &mut cur_cost, &mut cur_lines, &mut batches);
+            }
         }
     }
-    flush(&mut cur, &mut cur_cost, &mut cur_lines, &mut batches);
-
-    if batches.is_empty() && !opts.no_run_if_empty {
-        batches.push(base);
+    match end {
+        BuildEnd::Eof => {
+            flush(&mut cur, &mut cur_cost, &mut cur_lines, &mut batches);
+            if batches.is_empty() && !opts.no_run_if_empty {
+                batches.push(base);
+            }
+        }
+        BuildEnd::Error { flush_pending } => {
+            if flush_pending {
+                flush(&mut cur, &mut cur_cost, &mut cur_lines, &mut batches);
+            }
+        }
     }
-    Ok(batches)
+    Built {
+        batches,
+        error: None,
+    }
 }
 
 /// Split tokens into command batches according to -I, -n, -L, -s and -x.
@@ -1157,12 +1460,15 @@ pub fn build_batches(
 ) -> Result<Vec<Vec<String>>, String> {
     let base: Vec<Arg> = base_args.iter().map(|s| Arg::from_str(s)).collect();
     let replace = opts.replace_str.as_deref().map(str::as_bytes);
-    build_batches_raw(tokens, opts, &base, replace).map(|batches| {
-        batches
-            .into_iter()
-            .map(|args| args.into_iter().map(|a| a.to_lossy()).collect())
-            .collect()
-    })
+    let built = build_batches_raw(tokens, opts, &base, replace, BuildEnd::Eof);
+    if let Some(e) = built.error {
+        return Err(e);
+    }
+    Ok(built
+        .batches
+        .into_iter()
+        .map(|args| args.into_iter().map(|a| a.to_lossy()).collect())
+        .collect())
 }
 
 fn ansi_c_escape_byte(b: u8) -> String {
@@ -1442,7 +1748,7 @@ fn run_one(args: &[Arg], opts: &XargsOptions, slot: usize, slot_var: Option<&OsS
                 cmd.stdin(Stdio::from(f));
             }
             Err(e) => {
-                let _ = writeln!(io::stderr(), "xargs: {tty}: {e}");
+                let _ = writeln!(io::stderr(), "xargs: {tty}: {}", strerror_text(&e));
                 return 1;
             }
         }
@@ -1455,7 +1761,7 @@ fn run_one(args: &[Arg], opts: &XargsOptions, slot: usize, slot_var: Option<&OsS
     match cmd.status() {
         Ok(st) => status_code(st, &prog),
         Err(e) => {
-            let _ = writeln!(io::stderr(), "xargs: {}: {e}", prog);
+            let _ = writeln!(io::stderr(), "xargs: {}: {}", prog, strerror_text(&e));
             if e.kind() == io::ErrorKind::NotFound {
                 127
             } else {
@@ -1597,8 +1903,10 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
     } = match parse_args_os(&args) {
         Ok(v) => v,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "xargs: {e}");
-            let _ = writeln!(io::stderr(), "Try 'xargs --help' for more information.");
+            let _ = writeln!(io::stderr(), "xargs: {}", e.msg);
+            if e.hint {
+                let _ = writeln!(io::stderr(), "Try 'xargs --help' for more information.");
+            }
             return 1;
         }
     };
@@ -1609,6 +1917,12 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
     if opts.version {
         println!("xargs (rust-findutils) {}", env!("CARGO_PKG_VERSION"));
         return 0;
+    }
+    if opts.eof_str.is_some() && (opts.null || opts.delimiter.is_some()) {
+        let _ = writeln!(
+            io::stderr(),
+            "xargs: warning: the -E option has no effect if -0 or -d is used.\n"
+        );
     }
     let limits = match compute_exec_limits() {
         Some(l) => l,
@@ -1629,11 +1943,27 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
         );
         opts.max_chars = limits.posix_arg_size_max;
     }
-    if opts.eof_str.is_some() && (opts.null || opts.delimiter.is_some()) {
-        let _ = writeln!(
-            io::stderr(),
-            "xargs: warning: the -E option has no effect if -0 or -d is used."
-        );
+    // GNU opens -a FILE before printing --show-limits and reading input.
+    enum InputSrc {
+        Stdin,
+        File(File),
+    }
+    let mut input_src = InputSrc::Stdin;
+    if let Some(a) = input_file.as_ref() {
+        if a.as_bytes() != b"-" {
+            match File::open(a.to_os_string()) {
+                Ok(f) => input_src = InputSrc::File(f),
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "xargs: Cannot open input file '{}': {}",
+                        a.to_lossy(),
+                        strerror_text(&e)
+                    );
+                    return 1;
+                }
+            }
+        }
     }
     if opts.show_limits {
         let _ = writeln!(
@@ -1671,11 +2001,20 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
     } else {
         cmd
     };
+    let replace_mode = opts.replace_str.is_some();
+    let base_cost: usize = base_args.iter().map(arg_cost).sum();
+    if !replace_mode && base_cost > opts.max_chars {
+        // GNU pushes INITIAL-ARGS right after --show-limits, before reading.
+        let _ = writeln!(
+            io::stderr(),
+            "xargs: cannot fit single argument within argument list size limit"
+        );
+        return 1;
+    }
     let mut input = Vec::new();
-    let read_res = match input_file.as_ref() {
-        Some(a) if a.as_bytes() != b"-" => File::open(a.to_os_string())
-            .and_then(|mut file| file.read_to_end(&mut input).map(|_| ())),
-        _ => io::stdin().lock().read_to_end(&mut input).map(|_| ()),
+    let read_res = match input_src {
+        InputSrc::File(mut file) => file.read_to_end(&mut input).map(|_| ()),
+        InputSrc::Stdin => io::stdin().lock().read_to_end(&mut input).map(|_| ()),
     };
     if let Err(e) = read_res {
         let _ = writeln!(io::stderr(), "xargs: failed to read input: {e}");
@@ -1683,20 +2022,35 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
     }
     let eof_bytes = eof.as_ref().map(|a| a.as_bytes());
     let rep_bytes = replace.as_ref().map(|a| a.as_bytes());
-    let (tokens, token_error) = tokenize_partial_raw(&input, &opts, eof_bytes, rep_bytes);
-    let batches = match build_batches_raw(&tokens, &opts, &base_args, rep_bytes) {
-        Ok(b) => b,
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "xargs: {e}");
-            return 1;
-        }
+    // read_line()/read_string() stop with "argument line too long" once an
+    // item would overflow arg_max - initial_arg_cost - 1 bytes.
+    let token_limit: Option<isize> = if replace_mode {
+        None
+    } else {
+        Some(opts.max_chars as isize - base_cost as isize - 1)
     };
+    let (tokens, token_error) =
+        tokenize_partial_raw(&input, &opts, eof_bytes, rep_bytes, token_limit);
+    // GNU's exec_if_possible() flushes pending arguments on a tokenizer error
+    // unless -I or -x/-L is in effect.
+    let exit_if_size_now = opts.exit_if_size || replace_mode || opts.max_lines.is_some();
+    let end = match &token_error {
+        None => BuildEnd::Eof,
+        Some(_) => BuildEnd::Error {
+            flush_pending: !exit_if_size_now,
+        },
+    };
+    let built = build_batches_raw(&tokens, &opts, &base_args, rep_bytes, end);
     let slot_var_os: Option<OsString> = slot_var.as_ref().map(Arg::to_os_string);
-    let code = if batches.is_empty() || (token_error.is_some() && tokens.is_empty()) {
+    let code = if built.batches.is_empty() {
         0
     } else {
-        execute_batches(batches, &opts, slot_var_os.as_deref())
+        execute_batches(built.batches, &opts, slot_var_os.as_deref())
     };
+    if let Some(e) = built.error {
+        let _ = writeln!(io::stderr(), "xargs: {e}");
+        return 1;
+    }
     if let Some(e) = token_error {
         // GNU xargs flushes completed arguments before reporting a syntax
         // error and exits with status 1.
@@ -1704,6 +2058,14 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
         return 1;
     }
     code
+}
+
+fn strerror_text(e: &io::Error) -> String {
+    let s = e.to_string();
+    match s.find(" (os error ") {
+        Some(idx) => s[..idx].to_string(),
+        None => s,
+    }
 }
 
 #[cfg(test)]
@@ -1822,13 +2184,49 @@ mod tests {
 
     #[test]
     fn delimiter_escapes_and_slot_var() {
-        assert_eq!(parse_delim("-d", "\\72").unwrap(), b':');
-        assert_eq!(parse_delim("-d", "\\x3a").unwrap(), b':');
-        assert_eq!(parse_delim("-d", "\\n").unwrap(), b'\n');
-        assert_eq!(parse_delim("-d", "\\0").unwrap(), 0);
-        assert_eq!(parse_delim("-d", "\\101").unwrap(), b'A');
-        assert!(parse_delim("-d", "ab").is_err());
-        assert!(parse_delim("-d", "\\xZZ").is_err());
+        assert_eq!(parse_delim("\\72").unwrap(), b':');
+        assert_eq!(parse_delim("\\x3a").unwrap(), b':');
+        assert_eq!(parse_delim("\\n").unwrap(), b'\n');
+        assert_eq!(parse_delim("\\a").unwrap(), 0x07);
+        assert_eq!(parse_delim("\\b").unwrap(), 0x08);
+        assert_eq!(parse_delim("\\f").unwrap(), 0x0c);
+        assert_eq!(parse_delim("\\v").unwrap(), 0x0b);
+        assert_eq!(parse_delim("\\r").unwrap(), b'\r');
+        assert_eq!(parse_delim("\\t").unwrap(), b'\t');
+        assert_eq!(parse_delim("\\t"), parse_delim("\\t"));
+        assert_eq!(parse_delim("\\\\").unwrap(), b'\\');
+        assert_eq!(parse_delim("\\0").unwrap(), 0);
+        assert_eq!(parse_delim("\\101").unwrap(), b'A');
+        // GNU treats a bare \x as NUL and accepts 0x-prefixed hex after \x.
+        assert_eq!(parse_delim("\\x").unwrap(), 0);
+        assert_eq!(parse_delim("\\x0").unwrap(), 0);
+        assert_eq!(parse_delim("\\x000041").unwrap(), b'A');
+        let e = parse_delim("ab").unwrap_err();
+        assert_eq!(
+            e.msg,
+            "Invalid input delimiter specification ab: the delimiter must be either a single character or an escape sequence starting with \\."
+        );
+        assert!(!e.hint);
+        let e = parse_delim("\\q").unwrap_err();
+        assert_eq!(
+            e.msg,
+            "Invalid escape sequence \\q in input delimiter specification."
+        );
+        let e = parse_delim("\\xZZ").unwrap_err();
+        assert_eq!(
+            e.msg,
+            "Invalid escape sequence \\xZZ in input delimiter specification; trailing characters ZZ not recognised."
+        );
+        let e = parse_delim("\\777").unwrap_err();
+        assert_eq!(
+            e.msg,
+            "Invalid escape sequence \\777 in input delimiter specification; character values must not exceed 377."
+        );
+        let e = parse_delim("\\x100").unwrap_err();
+        assert_eq!(
+            e.msg,
+            "Invalid escape sequence \\x100 in input delimiter specification; character values must not exceed ff."
+        );
         let args: Vec<String> = ["-P", "0", "--process-slot-var=SLOT", "echo"]
             .iter()
             .map(|s| s.to_string())
@@ -2161,6 +2559,11 @@ mod tests {
         assert_eq!(te[0].bytes, b"a\xffb");
     }
 
+    fn build_ok(b: Built) -> Vec<Vec<Arg>> {
+        assert!(b.error.is_none(), "unexpected error: {:?}", b.error);
+        b.batches
+    }
+
     fn raw_base(parts: &[&str]) -> Vec<Arg> {
         parts.iter().map(|s| Arg::from_str(s)).collect()
     }
@@ -2172,7 +2575,13 @@ mod tests {
             ..Default::default()
         };
         let t = tokenize(b"a\xffb c\n", &o).unwrap();
-        let b = build_batches_raw(&t, &o, &raw_base(&["printf", "<%s>"]), None).unwrap();
+        let b = build_ok(build_batches_raw(
+            &t,
+            &o,
+            &raw_base(&["printf", "<%s>"]),
+            None,
+            BuildEnd::Eof,
+        ));
         assert_eq!(b.len(), 2);
         assert_eq!(b[0][2].as_bytes(), b"a\xffb");
         assert_eq!(b[1][2].as_bytes(), b"c");
@@ -2186,8 +2595,13 @@ mod tests {
             ..Default::default()
         };
         let ti = tokenize(b"p\xffq r\n", &oi).unwrap();
-        let bi =
-            build_batches_raw(&ti, &oi, &raw_base(&["echo", "pre-{}", "{}"]), Some(b"{}")).unwrap();
+        let bi = build_ok(build_batches_raw(
+            &ti,
+            &oi,
+            &raw_base(&["echo", "pre-{}", "{}"]),
+            Some(b"{}"),
+            BuildEnd::Eof,
+        ));
         assert_eq!(bi[0][0].as_bytes(), b"echo");
         assert_eq!(bi[0][1].as_bytes(), b"pre-p\xffq r");
         assert_eq!(bi[0][2].as_bytes(), b"p\xffq r");
@@ -2199,7 +2613,13 @@ mod tests {
             max_chars: 5,
             ..Default::default()
         };
-        let bc = build_batches_raw(&tc, &oc, &raw_base(&["e"]), None).unwrap();
+        let bc = build_ok(build_batches_raw(
+            &tc,
+            &oc,
+            &raw_base(&["e"]),
+            None,
+            BuildEnd::Eof,
+        ));
         assert_eq!(bc.len(), 1);
         assert_eq!(bc[0][1].as_bytes(), b"x\xff");
     }
@@ -2212,7 +2632,13 @@ mod tests {
             ..Default::default()
         };
         let ti = tokenize(b"X\n", &oi).unwrap();
-        let bi = build_batches_raw(&ti, &oi, &raw_base(&["ec{}", "hi{}"]), Some(b"{}")).unwrap();
+        let bi = build_ok(build_batches_raw(
+            &ti,
+            &oi,
+            &raw_base(&["ec{}", "hi{}"]),
+            Some(b"{}"),
+            BuildEnd::Eof,
+        ));
         assert_eq!(bi[0][0].as_bytes(), b"ec{}");
         assert_eq!(bi[0][1].as_bytes(), b"hiX");
 
@@ -2222,17 +2648,34 @@ mod tests {
             ..Default::default()
         };
         let te = tokenize(b"X\n", &oe).unwrap();
-        assert!(build_batches_raw(&te, &oe, &raw_base(&["echo", "hi"]), Some(b"")).is_err());
-        let be = build_batches_raw(&te, &oe, &raw_base(&["echo"]), Some(b"")).unwrap();
+        let be_err = build_batches_raw(
+            &te,
+            &oe,
+            &raw_base(&["echo", "hi"]),
+            Some(b""),
+            BuildEnd::Eof,
+        );
+        assert_eq!(be_err.error.as_deref(), Some("command too long"));
+        assert!(be_err.batches.is_empty());
+        let be = build_ok(build_batches_raw(
+            &te,
+            &oe,
+            &raw_base(&["echo"]),
+            Some(b""),
+            BuildEnd::Eof,
+        ));
         assert_eq!(be.len(), 1);
         assert_eq!(be[0].len(), 1);
         assert_eq!(be[0][0].as_bytes(), b"echo");
         let te_empty = tokenize(b"", &oe).unwrap();
-        assert!(
-            build_batches_raw(&te_empty, &oe, &raw_base(&["echo", "hi"]), Some(b""))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(build_ok(build_batches_raw(
+            &te_empty,
+            &oe,
+            &raw_base(&["echo", "hi"]),
+            Some(b""),
+            BuildEnd::Eof,
+        ))
+        .is_empty());
     }
 
     #[cfg(unix)]

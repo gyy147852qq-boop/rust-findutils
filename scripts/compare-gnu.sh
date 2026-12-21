@@ -588,6 +588,32 @@ compare_xargs "unmatched quote partial exec" "a \"b\n" printf '[%s]\n'
 compare_xargs "-I unmatched partial exec"   "good\nbad \"q\n" -I{} printf '[%s]\n' {}
 compare_xargs "-E STOP ignores malformed tail" "one\nSTOP\na \"b\n" -E STOP printf '<%s>\n'
 compare_xargs "empty --replace= no initial args" "a\nb\n" --replace= echo
+# -s/exit-if-size/tokenizer/replace-mode boundaries.
+compare_xargs "-x alone has no effect on -s overflow" "aaaa bbbb cc\n" -s 13 -x echo
+compare_xargs "-x with -n dies on -s overflow"  "aaaa bbbb cc\n" -s 13 -x -n 10 echo
+compare_xargs "-L implies -x on -s overflow"    "aaaa bbbb cc\n" -s 13 -L 10 echo
+compare_xargs "-I implies -x on -s overflow"    "XXXX\n" -I{} -s 8 echo {}
+compare_xargs "-s 0 clamps with warning"        "a\n" -s 0 echo
+compare_xargs "minimal -s fits exactly"         "a\n" -s 6 echo
+compare_xargs "minimal -s overflows"            "ab\n" -s 7 echo
+compare_xargs "argument line too long plain"    "aaaaaaaa\n" -s 8 echo
+compare_xargs "argument line too long -x -n"    "aaaaaaaa\n" -s 8 -x -n 1 echo
+compare_xargs "line too long keeps prior batch" "ok aaaaaaaa zz\n" -s 12 echo
+compare_xargs "line too long drops pending -x -n" "ok aaaaaaaa zz\n" -s 12 -x -n 2 echo
+compare_xargs "cannot fit single argument"      "a\n" -s 4 echo
+compare_xargs "replace command too long"        "X\n" -I "" -s 12 echo hi
+compare_xargs "-I -n1 keeps replace silently"   "a b\n" -I{} -n 1 printf '[%s]\n' {}
+compare_xargs "-i -n1 keeps replace silently"   "a b\n" -i -n 1 printf '[%s]\n' {}
+compare_xargs "--max-lines bare defaults to 1"  "a b\nc d\n" --max-lines echo
+compare_xargs "--max-lines=2"                   "a\nb\nc\nd\ne\n" --max-lines=2 echo
+compare_xargs "-l2 attached"                    "a b\nc d\ne\n" -l2 echo
+compare_xargs "-l optional arg leaves command"  "a b\nc d\n" -l 2 echo
+compare_xargs "cluster -rl2 attached"           "a b\nc d\ne\n" -rl2 echo
+compare_xargs "-d tab escape"                   $'a\tb\t' -d '\t' -n1 printf '<%s>\n'
+compare_xargs "-d newline escape"               $'a\nb\n' -d '\n' -n1 printf '<%s>\n'
+compare_xargs "-d hex escape"                   "a:b:" -d '\x3a' -n1 printf '<%s>\n'
+compare_xargs "-d bare hex is NUL"              "a\0b" -d '\x' -n1 printf '<%s>\n'
+compare_xargs "two args after -s and -n"        "a b\n" -s 13 -n 1 echo
 # Compare stdout, stderr and exit code under an identical minimal environment
 # (needed for --show-limits/ARG_MAX numbers and -t trace quoting).
 compare_xargs_full() {
@@ -612,6 +638,62 @@ compare_xargs "-E ignored with -0"          "a\0STOP\0b\0" -0 -E STOP printf '<%
 compare_xargs_full "--show-limits stderr"   "a\n" --show-limits echo
 compare_xargs_full "-s clamp warning"       "a\n" -s 999999999 echo
 compare_xargs_full "-t shell escape trace"  "a b\0a\tb\0plain\0a'b\0" -0 -t -n 1 printf '[%s]\n'
+# Option/number diagnostics, warning wording, error-path stderr alignment.
+compare_xargs_full "number error -n x"          "a\n" -n x echo
+compare_xargs_full "number error -n 0"          "a\n" -n 0 echo
+compare_xargs_full "number error -n -3"         "a\n" -n -3 echo
+compare_xargs_full "number -n +2 accepted"      "a b c\n" -n +2 echo
+compare_xargs_full "number -n leading space"    "a b c\n" -n " 2" echo
+compare_xargs_full "number -s x"                "a\n" -s x echo
+compare_xargs_full "number -s 0 warning"        "a\n" -s 0 echo
+compare_xargs_full "number -s -1 warning"       "a\n" -s -1 echo
+compare_xargs_full "number -L 0 label"          "a\n" -L 0 echo
+compare_xargs_full "number -l0 label"           "a b\n" -l0 echo
+compare_xargs_full "number -l-3 label"          "a\n" -l-3 echo
+compare_xargs_full "number --max-lines=0 label" "a\n" --max-lines=0 echo
+compare_xargs_full "number --max-lines=x label" "a\n" --max-lines=x echo
+compare_xargs_full "number -P 2147483648"       "a\n" -P 2147483648 echo
+compare_xargs_full "number -P x"                "a\n" -P x echo
+compare_xargs_full "number -P -1"               "a\n" -P -1 echo
+compare_xargs_full "warning -I then -n"         "a b\n" -I{} -n 2 echo {}
+compare_xargs_full "warning -n then -I"         "a b\n" -n 2 -I{} echo {}
+compare_xargs_full "warning -L then -n"         "a b\n" -L 1 -n 2 echo
+compare_xargs_full "warning -l2 then -n"        "a b\n" -l2 -n 3 echo
+compare_xargs_full "warning --max-lines=2 then -I" "a b\n" --max-lines=2 -I{} echo {}
+compare_xargs_full "warning -n then -L"         "a b\n" -n 2 -L 3 echo
+compare_xargs_full "warning --max-lines bare then -n" "a b\n" --max-lines -n 2 echo
+compare_xargs_full "warning -n then -l2"         "a b\n" -n 2 -l2 echo
+compare_xargs_full "warning -I then -l2"         "a b\n" -I{} -l2 echo {}
+compare_xargs "no warning -L then -l"           "a b\nc d\n" -L 2 -l3 echo
+compare_xargs_full "slot var includes ="        "a\n" --process-slot-var=A=B echo
+compare_xargs_full "slot var empty"             "a\n" --process-slot-var= echo
+compare_xargs_full "slot var assigned"          "a\n" -P 1 --process-slot-var=MYSLOT sh -c 'echo "$MYSLOT"' _
+compare_xargs_full "unknown long option"        "a\n" --zzz echo
+compare_xargs_full "ambiguous long --max="      "a\n" --max=2 echo
+compare_xargs_full "ambiguous long --e"         "a\n" --e echo
+compare_xargs_full "ambiguous long --ver"       "a\n" --ver echo
+compare_xargs_full "long option refuses argument" "a\n" --verbose=1 echo
+compare_xargs_full "long option missing argument" "a\n" --max-args
+compare_xargs_full "short option missing argument" "a\n" -n
+compare_xargs_full "unknown short option"       "a\n" -Z echo
+compare_xargs_full "bad option before --help"   "a\n" -zz --help
+compare_xargs_full "bad number before --version" "a\n" -n x --version
+compare_xargs_full "-E warning with -0"         $'a\0b\0' -0 -E STOP printf '<%s>\n'
+compare_xargs_full "-E warning with -d"         "a:b:" -d : -E STOP printf '<%s>\n'
+compare_xargs_full "-a missing input file"      "" -a /no/such/rf-input-file printf '<%s>\n'
+compare_xargs_full "spawn missing command"      "a\n" no-such-command-xyz
+compare_xargs_full "cannot fit single argument stderr" "a\n" -s 4 echo
+compare_xargs_full "argument line too long stderr" "aaaaaaaa\n" -s 8 echo
+compare_xargs_full "-x -n argument list too long stderr" "aaaa bbbb cc\n" -s 13 -x -n 10 echo
+compare_xargs_full "-L argument list too long stderr" "aaaa bbbb cc\n" -s 13 -L 10 echo
+compare_xargs_full "-I argument list too long stderr" "X\n" -I{} -s 8 echo {}
+compare_xargs_full "-I replace command too long stderr" "X\n" -I "" -s 12 echo hi
+compare_xargs_full "bad -d escape sequence"     "a\n" -d '\q' -n1 echo
+compare_xargs_full "bad -d non-escape"          "a\n" -d ab -n1 echo
+compare_xargs_full "bad -d hex overflow"        "a\n" -d '\x100' -n1 echo
+compare_xargs_full "bad -d octal overflow"      "a\n" -d '\777' -n1 echo
+compare_xargs_full "bad -d hex trailing"        "a\n" -d '\xZZ' -n1 echo
+compare_xargs_full "bad -d empty"               "a\n" -d '' -n1 echo
 
 if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
   compare_xargs_full "non-UTF-8 default argv" "a\\xffb\n" printf '<%s>'
