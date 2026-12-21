@@ -76,6 +76,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
+#[cfg(unix)]
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }

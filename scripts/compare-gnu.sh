@@ -204,8 +204,12 @@ compare_find_file_stdin_full() {
   local desc="$1"; local stdinfile="$2"; shift 2
   LC_ALL=C "$GNU_FIND" "$@" <"$stdinfile" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
   LC_ALL=C "$RF_FIND" "$@" <"$stdinfile" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
+  # GNU findutils 4.9.x releases differ on whether the -ok/-files0-from
+  # conflict diagnostics end with an extra blank line; ignore blank lines.
+  sed '/^$/d' "$CMP_TMP.gnu.err" > "$CMP_TMP.gnu.errn"
+  sed '/^$/d' "$CMP_TMP.rf.err" > "$CMP_TMP.rf.errn"
   if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
-     && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
+     && diff -q "$CMP_TMP.gnu.errn" "$CMP_TMP.rf.errn" >/dev/null \
      && [ "$g" = "$r" ]; then
     PASS=$((PASS+1))
     echo "PASS: $desc"
@@ -213,7 +217,7 @@ compare_find_file_stdin_full() {
     FAIL=$((FAIL+1))
     echo "FAIL: $desc (gnu exit=$g, rust exit=$r)"
     diff -u "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" | head -20
-    diff -u "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" | head -20
+    diff -u "$CMP_TMP.gnu.errn" "$CMP_TMP.rf.errn" | head -20
   fi
 }
 
