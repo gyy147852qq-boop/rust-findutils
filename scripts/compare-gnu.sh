@@ -82,6 +82,18 @@ ln -s nowhere "$TMP/tree/broken" 2>/dev/null || true
 sleep 0.05
 : > "$TMP/tree/birth_new.dat"
 
+# Fixtures for -ls/-fls formatting, %Z and interactive/error-path parity.
+LSF="$TMP/lsfix"
+mkdir -p "$LSF"
+printf 'x' > "$LSF/small.txt"
+dd if=/dev/null of="$LSF/big_sparse" bs=1 seek=123456789 2>/dev/null || true
+touch -t 202001020304.05 "$LSF/small.txt" "$LSF/big_sparse" 2>/dev/null || true
+: > "$LSF/future_half_hour"
+touch -d '+30 minutes' "$LSF/future_half_hour" 2>/dev/null || true
+: > "$LSF/old_181d"
+touch -d '181 days ago' "$LSF/old_181d" 2>/dev/null || true
+ln -s small.txt "$LSF/link_small" 2>/dev/null || true
+
 PASS=0
 FAIL=0
 CMP_TMP="$TMP/cmp"
@@ -104,11 +116,13 @@ compare() {
 }
 
 # Like compare(), but also requires identical stderr and unsorted stdout
-# (for diagnostics emitted in a fixed order).
+# (for diagnostics emitted in a fixed order). LC_ALL=C fixes GNU's diagnostic
+# quote characters (`'...'`) so they match this crate's ASCII quoting on any
+# host locale.
 compare_find_full() {
   local desc="$1"; shift
-  "$GNU_FIND" "$@" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
-  "$RF_FIND" "$@" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
+  LC_ALL=C "$GNU_FIND" "$@" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
+  LC_ALL=C "$RF_FIND" "$@" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
   if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
      && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
      && [ "$g" = "$r" ]; then
@@ -394,6 +408,87 @@ rm -f "$FLS_G" "$FLS_R"
 compare "quit"                            "$T" -name a.txt -print -quit
 compare "true/false"                      "$T" -name a.txt -true -o -name b.log -false
 compare "missing path exit code"          "$TMP/does-not-exist"
+
+# -ls/-fls parity: GNU's six-month window (6*30 days, +1h future slop),
+# dynamic column widening, and `major, minor` for device nodes.
+compare "ls future half hour shows hh:mm"  "$LSF/future_half_hour" -ls
+compare "ls 181 days shows year"           "$LSF/old_181d" -ls
+compare "ls sparse widens size column"     "$LSF/big_sparse" "$LSF/small.txt" -ls
+compare "ls symlink listing"               "$LSF/link_small" -ls
+compare "ls followed symlink"              -L "$LSF/link_small" -ls
+compare "ls followed symlink -H"           -H "$LSF/link_small" -ls
+if [ -c /dev/null ]; then
+  compare "ls char device major minor"     /dev/null -ls
+fi
+
+# -printf %Z: GNU expands to empty when getfilecon fails, still exits 1.
+compare "printf %Z failure expansion"      "$T" -name a.txt -printf '%Z|%y\n'
+compare "printf %Z width and precision"    "$T" -name a.txt -printf '[%10Z][%-4Z][%.2Z]\n'
+
+# -exec/-ok error paths: signal diagnostics, spawn failures, `+` exit status.
+compare_find_full "ok plus rejected"          "$T" -name a.txt -ok echo {} +
+compare_find_full "exec missing command ;"    "$T" -name a.txt -exec /no/such/cmd-rf {} ';'
+compare_find_full "exec missing command +"    "$T" -name a.txt -exec /no/such/cmd-rf {} +
+compare_find_full "exec signal ;"             "$T" -name a.txt -exec sh -c 'kill -TERM $$' {} ';'
+compare_find_full "exec signal +"             "$T" -name a.txt -exec sh -c 'kill -KILL $$' {} +
+
+# Interactive -ok: prompt shape, yesno answers, child stdin, -okdir path.
+compare_find_stdin() {
+  local desc="$1"; local input="$2"; shift 2
+  printf '%b' "$input" | LC_ALL=C "$GNU_FIND" "$@" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
+  printf '%b' "$input" | LC_ALL=C "$RF_FIND" "$@" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
+  if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
+     && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
+     && [ "$g" = "$r" ]; then
+    PASS=$((PASS+1))
+    echo "PASS: $desc"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: $desc (gnu exit=$g, rust exit=$r)"
+    diff -u "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" | head -20
+    diff -u "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" | head -20
+  fi
+}
+compare_find_stdin "ok prompt and yes accepted"    "yes\n" "$T/a.txt" -ok echo GOT {} ';'
+compare_find_stdin "ok prompt and n rejected"      "n\n"   "$T/a.txt" -ok echo GOT {} ';'
+compare_find_stdin "ok rejects leading space"      " y\n"  "$T/a.txt" -ok echo GOT {} ';'
+compare_find_stdin "okdir prompt uses pathname"    "n\n"   "$T/sub" -okdir echo GOT {} ';'
+compare_find_stdin "ok child stdin is /dev/null"   "y\nSECRET\n" "$T/a.txt" -ok sh -c 'read x && echo GOT:$x || echo NOINPUT' {} ';'
+compare_find_stdin "exec inherits stdin ;"         "HELLO\n" "$T/a.txt" -exec sh -c 'read x && echo GOT:$x || echo NOINPUT' {} ';'
+compare_find_stdin "exec inherits stdin +"         "HELLO\n" "$T/a.txt" -exec sh -c 'read x && echo GOT:$x || echo NOINPUT' {} '+'
+
+# Output write failures: /dev/full reports the stream, exits 1.
+if [ "$(uname -s 2>/dev/null)" = "Linux" ] && [ -c /dev/full ] && [ -w /dev/full ]; then
+  LC_ALL=C "$GNU_FIND" "$T/a.txt" -ls >/dev/full 2>"$CMP_TMP.gnu.err"; g=$?
+  LC_ALL=C "$RF_FIND" "$T/a.txt" -ls >/dev/full 2>"$CMP_TMP.rf.err"; r=$?
+  if diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null && [ "$g" = "$r" ]; then
+    PASS=$((PASS+1))
+    echo "PASS: ls stdout /dev/full diagnostic and exit"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: ls stdout /dev/full (gnu exit=$g, rust exit=$r)"
+    diff -u "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" | head -20
+  fi
+  for wr_mode in fls fprintf; do
+    if [ "$wr_mode" = fls ]; then
+      LC_ALL=C "$GNU_FIND" "$T/a.txt" -fls /dev/full >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; g=$?
+      LC_ALL=C "$RF_FIND" "$T/a.txt" -fls /dev/full >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; r=$?
+    else
+      LC_ALL=C "$GNU_FIND" "$T/a.txt" -fprintf /dev/full '%p\n' >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; g=$?
+      LC_ALL=C "$RF_FIND" "$T/a.txt" -fprintf /dev/full '%p\n' >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; r=$?
+    fi
+    if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
+       && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
+       && [ "$g" = "$r" ]; then
+      PASS=$((PASS+1))
+      echo "PASS: $wr_mode /dev/full diagnostic and exit"
+    else
+      FAIL=$((FAIL+1))
+      echo "FAIL: $wr_mode /dev/full (gnu exit=$g, rust exit=$r)"
+      diff -u "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" | head -20
+    fi
+  done
+fi
 
 # -execdir must refuse a PATH containing the current directory or relative entries.
 OLD_PATH="$PATH"

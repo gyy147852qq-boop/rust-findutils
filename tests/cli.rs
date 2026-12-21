@@ -2022,7 +2022,6 @@ fn find_execdir_rejects_unsafe_path() {
 fn find_local_times_and_ls_match_localtime() {
     let t = TempTree::new("local-time");
     t.file("old.bin", "x");
-    t.file("new.bin", "y");
     let old = t.path("old.bin");
     let st = Command::new("touch")
         .env("TZ", "UTC0")
@@ -2075,6 +2074,9 @@ fn find_local_times_and_ls_match_localtime() {
         .args(["-u", "+%b %e %H:%M"])
         .output()
         .unwrap();
+    // Create the recent file between the two `date` samples so its mtime
+    // minute is guaranteed to match one of them even across a minute tick.
+    t.file("new.bin", "y");
     let o = Command::new(FIND)
         .env("TZ", "UTC0")
         .arg(&root)
@@ -2943,4 +2945,359 @@ fn xargs_unix_whitespace_continuation_and_delimiter() {
     assert!(o.status.success());
     assert_eq!(o.stdout, b"[a]\n[STOP]\n[b]\n");
     assert!(String::from_utf8_lossy(&o.stderr).contains("has no effect"));
+}
+
+#[test]
+fn find_ls_recent_window_and_future_slop() {
+    use std::time::{Duration, SystemTime};
+    let t = TempTree::new("lswindow");
+    for name in [
+        "now.txt",
+        "future30.txt",
+        "future2h.txt",
+        "old179.txt",
+        "old181.txt",
+    ] {
+        t.file(name, "x");
+    }
+    let set_age = |name: &str, offset_secs: i64| {
+        let file = fs::File::options().write(true).open(t.path(name)).unwrap();
+        let when = if offset_secs >= 0 {
+            SystemTime::now() + Duration::from_secs(offset_secs as u64)
+        } else {
+            SystemTime::now() - Duration::from_secs((-offset_secs) as u64)
+        };
+        file.set_modified(when).unwrap();
+    };
+    let day = 86_400i64;
+    set_age("future30.txt", 30 * 60);
+    set_age("future2h.txt", 2 * 3600);
+    set_age("old179.txt", -179 * day);
+    set_age("old181.txt", -181 * day);
+
+    let ls_line = |name: &str| -> String {
+        let o = run_find(&[&t.s(name), "-ls"]);
+        assert!(
+            o.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).trim_end().to_string()
+    };
+    // GNU listfile: 6*30 days into the past and up to one hour into the
+    // future show HH:MM; older timestamps (and >1h in the future) show the year.
+    let line = ls_line("future30.txt");
+    assert!(
+        !line.contains("  20"),
+        "future +30min should show HH:MM: {line}"
+    );
+    let line = ls_line("old179.txt");
+    assert!(
+        !line.contains("  20"),
+        "179 days old should show HH:MM: {line}"
+    );
+    let line = ls_line("old181.txt");
+    assert!(
+        line.contains("  20"),
+        "181 days old should show the year: {line}"
+    );
+    let line = ls_line("future2h.txt");
+    assert!(
+        line.contains("  20"),
+        "future +2h should show the year: {line}"
+    );
+}
+
+#[test]
+fn find_ls_dynamic_column_widths() {
+    let t = TempTree::new("lswidth");
+    t.file("small.txt", "x");
+    // Sparse 9-digit file: GNU widens the size column to 9 for later lines.
+    let big = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(t.path("big.bin"))
+        .unwrap();
+    big.set_len(123_456_789).unwrap();
+    drop(big);
+
+    let big_path = t.s("big.bin");
+    let small_path = t.s("small.txt");
+    let o = run_find(&[&big_path, &small_path, "-ls"]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let text = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    // GNU `-ls` quotes names C-style, so Windows separators appear as `\\`.
+    let ls_path = |p: &str| p.replace('\\', "\\\\");
+    let big_name = lines[0]
+        .find(&ls_path(&big_path))
+        .expect("big path in ls line");
+    let small_name = lines[1]
+        .find(&ls_path(&small_path))
+        .expect("small path in ls line");
+    assert_eq!(
+        big_name, small_name,
+        "size column should stay 9 wide for later lines: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn find_ls_followed_symlink_has_no_arrow() {
+    use std::os::unix::fs::symlink;
+    let t = TempTree::new("lslink");
+    t.file("target.txt", "x");
+    symlink("target.txt", t.path("link")).unwrap();
+
+    // Without -L the listing shows the link and ` -> target`.
+    let o = run_find(&[&t.s("link"), "-ls"]);
+    assert!(o.status.success());
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains(" -> target.txt"), "{text}");
+
+    // With -L/-H the stat data is the target's, so GNU prints no arrow.
+    for flag in ["-L", "-H"] {
+        let o = run_find(&[flag, &t.s("link"), "-ls"]);
+        assert!(o.status.success());
+        let text = String::from_utf8_lossy(&o.stdout);
+        assert!(text.contains(t.s("link").as_str()), "{text}");
+        assert!(
+            !text.contains(" -> "),
+            "{flag} -ls must not show an arrow: {text}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn find_ls_device_nodes_show_major_minor() {
+    let o = run_find(&["/dev/null", "-ls"]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let text = String::from_utf8_lossy(&o.stdout);
+    // /dev/null is a char device with major 1, minor 3 and the mode type `c`.
+    assert!(text.contains(" crw"), "{text}");
+    assert!(text.contains(" 1,   3 "), "{text}");
+    assert!(text.trim_end().ends_with("/dev/null"), "{text}");
+}
+
+#[test]
+fn find_printf_selinux_context_matches_gnu() {
+    let t = TempTree::new("selinux");
+    t.file("f.txt", "x");
+    let path = t.s("f.txt");
+    // %Z must be a recognized directive (no parse-time warning).
+    let o = run_find(&[&path, "-printf", "[%Z]\n"]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        !err.contains("unrecognized format directive"),
+        "stderr={err}"
+    );
+    if out == "[]\n" {
+        // Unlabeled filesystem (no SELinux labels): GNU prints an empty
+        // expansion, reports getfilecon failure and exits 1.
+        assert_eq!(o.status.code(), Some(1), "stderr={err}");
+        // Diagnostics use GNU's C-style filename quoting (`\` becomes `\\`).
+        let quoted_path = path.replace('\\', "\\\\");
+        assert!(
+            err.contains(&format!("find: getfilecon failed: '{quoted_path}': ")),
+            "stderr={err}"
+        );
+        let o = run_find(&[&path, "-printf", "[%10Z][%.2Z]\n"]);
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "[          ][]\n");
+        assert_eq!(o.status.code(), Some(1));
+    } else {
+        // SELinux-enabled host with a label on the file.
+        assert!(o.status.success(), "stderr={err}");
+        assert!(
+            out.starts_with('[') && out.ends_with("]\n") && out.len() > 3,
+            "unexpected %Z output: {out:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn find_ok_prompt_yesno_and_plus_rejected() {
+    let t = TempTree::new("ok");
+    t.file("a.txt", "x");
+    t.dir("oksub");
+    t.file("oksub/only.txt", "x");
+    let run_ok = |input: &str, args: &[&str]| -> Output {
+        let mut child = Command::new(FIND)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let path = t.s("a.txt");
+
+    // Prompt is `< COMMAND ... PATHNAME > ? ` (unexpanded command template).
+    let o = run_ok("n\n", &[&path, "-ok", "echo", "GOT", "{}", ";"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        o.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        format!("< echo ... {path} > ? ")
+    );
+
+    // gnulib yesno: the first character decides ("yes" accepts, " y" does not).
+    let o = run_ok("yes\n", &[&path, "-ok", "echo", "GOT", "{}", ";"]);
+    assert_eq!(out_lines(&o), vec![format!("GOT {path}")]);
+    let o = run_ok(" y\n", &[&path, "-ok", "echo", "GOT", "{}", ";"]);
+    assert!(o.stdout.is_empty());
+
+    // -okdir prompts with the original pathname (starting point included).
+    let sub = t.s("oksub");
+    let o = run_ok("n\n", &[&sub, "-okdir", "echo", "GOT", "{}", ";"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        format!("< echo ... {sub} > ? < echo ... {sub}/only.txt > ? ")
+    );
+
+    // GNU only accepts `{} +` for -exec/-execdir, not for -ok/-okdir.
+    let o = run_ok("y\n", &[&path, "-ok", "echo", "{}", "+"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("missing argument to `-ok'"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // The -ok child gets /dev/null on stdin so it cannot eat answers; -exec
+    // and -exec ... + inherit find's stdin.
+    let read_cmd = "read x && echo GOT:$x || echo NOINPUT";
+    let o = run_ok(
+        "y\nSECRET\n",
+        &[&path, "-ok", "sh", "-c", read_cmd, "{}", ";"],
+    );
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "NOINPUT");
+    let o = run_ok(
+        "HELLO\n",
+        &[&path, "-exec", "sh", "-c", read_cmd, "{}", ";"],
+    );
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "GOT:HELLO");
+    let o = run_ok(
+        "HELLO\n",
+        &[&path, "-exec", "sh", "-c", read_cmd, "{}", "+"],
+    );
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "GOT:HELLO");
+}
+
+#[cfg(unix)]
+#[test]
+fn find_exec_error_signal_and_exit_status() {
+    let t = TempTree::new("execerr");
+    t.file("a.txt", "x");
+    let path = t.s("a.txt");
+
+    // Spawn failure: GNU's child prints the error and exits 1; the `;` form
+    // leaves find's exit status at 0, while `{} +` sets it to 1.
+    let o = run_find(&[&path, "-exec", "/no/such/cmd-rf-t2", "{}", ";"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "find: '/no/such/cmd-rf-t2': No such file or directory\n"
+    );
+    let o = run_find(&[&path, "-exec", "/no/such/cmd-rf-t2", "{}", "+"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "find: '/no/such/cmd-rf-t2': No such file or directory\n"
+    );
+
+    // Signal termination is reported GNU-style; exit status is 0 for `;`
+    // and 1 for `{} +`.
+    let o = run_find(&[&path, "-exec", "sh", "-c", "kill -TERM $$", "{}", ";"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "find: 'sh' terminated by signal 15\n"
+    );
+    let o = run_find(&[&path, "-exec", "sh", "-c", "kill -KILL $$", "{}", "+"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "find: 'sh' terminated by signal 9\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn find_output_write_errors_report_and_exit_one() {
+    use std::io::Read;
+    let t = TempTree::new("devfull");
+    t.file("a.txt", "x");
+    let path = t.s("a.txt");
+
+    // Writing -ls output to a full stdout fails: GNU reports the stream and
+    // gnulib's close_stdout appends "write error", with exit status 1.
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let mut child = Command::new(FIND)
+        .arg(&path)
+        .arg("-ls")
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err_buf = Vec::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut err_buf)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(1));
+    let err = String::from_utf8_lossy(&err_buf);
+    assert!(
+        err.contains("find: 'standard output': No space left on device"),
+        "stderr={err}"
+    );
+    assert!(err.contains("find: write error"), "stderr={err}");
+
+    // -fls / -fprintf to a full destination: one diagnostic naming the file.
+    for args in [
+        vec![path.as_str(), "-fls", "/dev/full"],
+        vec![path.as_str(), "-fprintf", "/dev/full", "%p\n"],
+    ] {
+        let o = run_find(&args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            "find: '/dev/full': No space left on device\n",
+            "{args:?}"
+        );
+    }
+
+    // Opening the destination fails; diagnostics omit Rust's "(os error N)".
+    let bad = t.s("missing-dir/out.txt");
+    let o = run_find(&[&path, "-fprint", &bad]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("No such file or directory"), "stderr={err}");
+    assert!(!err.contains("os error"), "stderr={err}");
 }

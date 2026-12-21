@@ -700,7 +700,10 @@ impl ParserState {
                     if a.as_slice() == b";" {
                         break;
                     }
-                    if a.as_slice() == b"+" {
+                    // GNU only accepts the `{} +` terminator for -exec and
+                    // -execdir; for -ok/-okdir a `+` is an ordinary argument
+                    // and a missing ';' is a parse error.
+                    if !ok && a.as_slice() == b"+" {
                         if template_raw.last().map(|s| s.as_slice()) != Some(b"{}".as_slice()) {
                             return Err(format!(
                                 "only one instance of {{}} is supported with `{tok} ... +'"
@@ -1314,6 +1317,36 @@ impl Current {
     }
 }
 
+/// Column widths for GNU-compatible `-ls`/`-fls` output. GNU's listfile
+/// widens each column as soon as a printed value overflows it, and the
+/// widened widths persist for the rest of the run (shared between `-ls` and
+/// `-fls`).
+struct LsWidths {
+    inode: usize,
+    blocks: usize,
+    nlink: usize,
+    owner: usize,
+    group: usize,
+    major: usize,
+    minor: usize,
+    size: usize,
+}
+
+impl Default for LsWidths {
+    fn default() -> Self {
+        LsWidths {
+            inode: 9,
+            blocks: 6,
+            nlink: 3,
+            owner: 8,
+            group: 8,
+            major: 3,
+            minor: 3,
+            size: 8,
+        }
+    }
+}
+
 pub struct Ctx {
     cfg: FindConfig,
     pub had_error: Cell<bool>,
@@ -1322,6 +1355,12 @@ pub struct Ctx {
     current: RefCell<Option<Current>>,
     out: RefCell<BufWriter<io::Stdout>>,
     files: RefCell<HashMap<Vec<u8>, File>>,
+    /// Destinations for which a write error has already been reported.
+    failed_files: RefCell<Vec<Vec<u8>>>,
+    /// Program start time (GNU `options.start_time`), used by `-ls`.
+    start_time: SystemTime,
+    ls_widths: RefCell<LsWidths>,
+    stdout_error: Cell<bool>,
     now: SystemTime,
     roots: Vec<Vec<u8>>,
 }
@@ -1329,17 +1368,47 @@ pub struct Ctx {
 impl Ctx {
     fn report(&self, path: &str, err: &io::Error) {
         self.had_error.set(true);
-        let _ = writeln!(io::stderr(), "find: '{path}': {err}");
+        let _ = writeln!(io::stderr(), "find: '{path}': {}", gnu_error_text(err));
+    }
+
+    fn report_stdout_error(&self, err: &io::Error) {
+        self.had_error.set(true);
+        if !self.stdout_error.get() {
+            self.stdout_error.set(true);
+            let _ = writeln!(
+                io::stderr(),
+                "find: 'standard output': {}",
+                gnu_error_text(err)
+            );
+        }
+    }
+
+    fn report_file_error(&self, name: &[u8], err: &io::Error) {
+        self.had_error.set(true);
+        let mut failed = self.failed_files.borrow_mut();
+        if failed.iter().any(|n| n == name) {
+            return;
+        }
+        failed.push(name.to_vec());
+        let disp = String::from_utf8_lossy(name);
+        let _ = writeln!(io::stderr(), "find: '{disp}': {}", gnu_error_text(err));
     }
 
     fn write_out(&self, bytes: &[u8]) {
+        if self.stdout_error.get() {
+            return;
+        }
         let mut out = self.out.borrow_mut();
-        if out.write_all(bytes).is_err() {
-            self.had_error.set(true);
+        if let Err(e) = out.write_all(bytes) {
+            drop(out);
+            self.report_stdout_error(&e);
         }
     }
 
     fn write_file(&self, name: &[u8], bytes: &[u8]) {
+        if self.failed_files.borrow().iter().any(|n| n == name) {
+            return;
+        }
         let mut files = self.files.borrow_mut();
         if !files.contains_key(name) {
             match OpenOptions::new()
@@ -1352,25 +1421,82 @@ impl Ctx {
                     files.insert(name.to_vec(), f);
                 }
                 Err(e) => {
-                    self.had_error.set(true);
-                    let disp = String::from_utf8_lossy(name);
-                    let _ = writeln!(io::stderr(), "find: '{disp}': {e}");
+                    drop(files);
+                    self.report_file_error(name, &e);
                     return;
                 }
             }
         }
-        if let Some(f) = files.get_mut(name) {
-            if f.write_all(bytes).is_err() {
-                self.had_error.set(true);
-            }
+        let res = match files.get_mut(name) {
+            Some(f) => f.write_all(bytes),
+            None => Ok(()),
+        };
+        if let Err(e) = res {
+            drop(files);
+            self.report_file_error(name, &e);
         }
     }
 
     fn flush_files(&self) {
-        for f in self.files.borrow_mut().values_mut() {
-            let _ = f.flush();
+        let mut errs: Vec<(Vec<u8>, io::Error)> = Vec::new();
+        {
+            let mut files = self.files.borrow_mut();
+            for (name, f) in files.iter_mut() {
+                if let Err(e) = f.flush() {
+                    errs.push((name.clone(), e));
+                }
+            }
+        }
+        for (name, e) in &errs {
+            self.report_file_error(name, e);
         }
     }
+}
+
+/// Format an I/O error the way GNU's `error()` does: the raw OS message
+/// without Rust's ` (os error N)` suffix.
+fn gnu_error_text(err: &io::Error) -> String {
+    let s = err.to_string();
+    match s.rfind(" (os error ") {
+        Some(i) if s.ends_with(')') => s[..i].to_string(),
+        _ => s,
+    }
+}
+
+/// Quote a file name for diagnostics like GNU's `safely_quote_err_filename`
+/// in the C locale (single quotes, C-style escapes for special characters).
+fn quote_err_filename(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'\'' => out.push_str("\\'"),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b if (0x20..=0x7e).contains(&b) => out.push(b as char),
+            _ => {
+                // Keep valid UTF-8 sequences (locale quoting style keeps
+                // printable multibyte characters); escape stray bytes.
+                if let Ok(s) = std::str::from_utf8(&raw[i..]) {
+                    if let Some(ch) = s.chars().next() {
+                        out.push(ch);
+                        i += ch.len_utf8();
+                        continue;
+                    }
+                }
+                out.push_str(&format!("\\{b:03o}"));
+            }
+        }
+        i += 1;
+    }
+    out.push('\'');
+    out
 }
 
 /// Entry point for the `find` binary. Returns the process exit code.
@@ -1561,6 +1687,10 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
         current: RefCell::new(None),
         out: RefCell::new(BufWriter::new(io::stdout())),
         files: RefCell::new(HashMap::new()),
+        failed_files: RefCell::new(Vec::new()),
+        start_time: now_sys,
+        ls_widths: RefCell::new(LsWidths::default()),
+        stdout_error: Cell::new(false),
         now,
         roots: roots.clone(),
     };
@@ -1584,7 +1714,14 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
         flush_exec(&ctx, act);
     }
     ctx.flush_files();
-    let _ = ctx.out.borrow_mut().flush();
+    let flush_result = ctx.out.borrow_mut().flush();
+    if let Err(e) = &flush_result {
+        ctx.report_stdout_error(e);
+    }
+    if ctx.stdout_error.get() {
+        // Mirrors gnulib's close_stdout diagnostic at exit.
+        let _ = writeln!(io::stderr(), "find: write error");
+    }
     if ctx.had_error.get() {
         1
     } else {
@@ -2242,11 +2379,16 @@ fn eval_exec(act: &ExecAction, ctx: &Ctx, cur: &Current) -> bool {
             .iter()
             .map(|t| subst_template(t, &dir_raw))
             .collect();
-        if act.ok && !confirm_ok(&args) {
+        if act.ok && !confirm_ok(&act.template_raw[0], &cur.raw) {
             return false;
         }
         let mut cmd = Command::new(&args[0]);
-        cmd.args(&args[1..]).stdin(Stdio::null());
+        cmd.args(&args[1..]);
+        if act.ok {
+            // GNU closes/reopens stdin on /dev/null in the child of -ok/-okdir
+            // so it cannot consume answers meant for find; -exec inherits it.
+            cmd.stdin(Stdio::null());
+        }
         if act.dir {
             let parent = cur
                 .path
@@ -2257,14 +2399,48 @@ fn eval_exec(act: &ExecAction, ctx: &Ctx, cur: &Current) -> bool {
             cmd.current_dir(parent);
         }
         match cmd.status() {
-            Ok(st) => st.success(),
+            Ok(st) => {
+                report_child_status(ctx, &args[0], &st, false);
+                st.success()
+            }
             Err(e) => {
-                ctx.had_error.set(true);
-                let _ = writeln!(io::stderr(), "find: '{}': {e}", args[0].to_string_lossy());
+                // GNU's child reports the exec failure and exits 1; for the
+                // `;` form the parent treats that like any failing command
+                // (expression false, find's exit status unchanged).
+                let _ = writeln!(
+                    io::stderr(),
+                    "find: {}: {}",
+                    quote_err_filename(&os_bytes(args[0].as_os_str())),
+                    gnu_error_text(&e)
+                );
                 false
             }
         }
     }
+}
+
+/// Report a child's signal death the way GNU find does. `multiple` is true
+/// for `-exec ... {} +` batches, where any failure also sets exit status 1.
+fn report_child_status(ctx: &Ctx, program: &OsStr, st: &std::process::ExitStatus, multiple: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = st.signal() {
+            let _ = writeln!(
+                io::stderr(),
+                "find: {} terminated by signal {sig}",
+                quote_err_filename(&os_bytes(program))
+            );
+            if multiple {
+                ctx.had_error.set(true);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ctx, program, multiple);
+    }
+    let _ = st.success();
 }
 
 /// Replace every `{}` in a raw template argument with raw path bytes.
@@ -2283,20 +2459,32 @@ fn subst_template(t: &[u8], raw: &[u8]) -> OsString {
     os_from_raw(&out)
 }
 
-fn confirm_ok(args: &[OsString]) -> bool {
-    let rendered: Vec<String> = args
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    let line = rendered.join(" ");
-    let prompt = format!("< {line} ... {line} > ? ");
-    let _ = write!(io::stderr(), "{prompt}");
+/// GNU `-ok` prompt: `< COMMAND ... PATHNAME > ? ` (the command word as
+/// written and the path being considered), answered from standard input; any
+/// line whose first character is `y` or `Y` accepts (gnulib yesno/`rpmatch`
+/// in the C locale).
+fn confirm_ok(program: &[u8], path: &[u8]) -> bool {
+    let stderr = io::stderr();
+    let mut h = stderr.lock();
+    let _ = h.write_all(b"< ");
+    let _ = h.write_all(program);
+    let _ = h.write_all(b" ... ");
+    let _ = h.write_all(path);
+    let _ = h.write_all(b" > ? ");
+    drop(h);
     let _ = io::stderr().flush();
-    let mut answer = String::new();
-    if io::stdin().lock().read_line(&mut answer).is_err() {
-        return false;
+    let mut answer = Vec::new();
+    match io::stdin().lock().read_until(b'\n', &mut answer) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => ok_answer_accepts(&answer),
     }
-    matches!(answer.trim(), "y" | "Y")
+}
+
+/// gnulib `yesno()`/`rpmatch` in the C locale: affirmative when the first
+/// character of the line is `y` or `Y` (so "yes" is accepted and a leading
+/// space is not).
+fn ok_answer_accepts(line: &[u8]) -> bool {
+    matches!(line.first(), Some(b'y' | b'Y'))
 }
 
 pub fn flush_exec(ctx: &Ctx, act: &ExecAction) {
@@ -2314,24 +2502,26 @@ pub fn flush_exec(ctx: &Ctx, act: &ExecAction) {
         args.push(os_from_raw(t));
     }
     args.extend(pending);
-    if act.ok && !confirm_ok(&args) {
-        *act.pending_dir.borrow_mut() = None;
-        return;
-    }
     let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..]).stdin(Stdio::null());
+    cmd.args(&args[1..]);
     if let Some(dir) = act.pending_dir.borrow_mut().take() {
         cmd.current_dir(dir);
     }
     match cmd.status() {
         Ok(st) => {
             if !st.success() {
+                report_child_status(ctx, &args[0], &st, true);
                 ctx.had_error.set(true);
             }
         }
         Err(e) => {
             ctx.had_error.set(true);
-            let _ = writeln!(io::stderr(), "find: '{}': {e}", args[0].to_string_lossy());
+            let _ = writeln!(
+                io::stderr(),
+                "find: {}: {}",
+                quote_err_filename(&os_bytes(args[0].as_os_str())),
+                gnu_error_text(&e)
+            );
         }
     }
 }
@@ -3869,7 +4059,7 @@ fn validate_printf_format(fmt: &[u8]) -> Result<(), String> {
             }
             b'p' | b'f' | b'h' | b'P' | b's' | b'm' | b'M' | b'y' | b'Y' | b'l' | b'd' | b'i'
             | b'n' | b'b' | b'k' | b'u' | b'g' | b'U' | b'G' | b'D' | b'F' | b'H' | b'S' | b'a'
-            | b'c' | b't' => i += 1,
+            | b'c' | b't' | b'Z' => i += 1,
             other => {
                 let mut msg = b"unrecognized format directive `%".to_vec();
                 msg.push(other);
@@ -4097,6 +4287,20 @@ fn format_entry(fmt: &[u8], ctx: &Ctx, cur: &Current) -> Vec<u8> {
                 push_string_field(&mut out, ty.as_bytes(), &spec);
             }
             'H' => push_string_field(&mut out, &cur.start, &spec),
+            'Z' => match selinux_context(ctx, cur) {
+                Ok(v) => push_string_field(&mut out, &v, &spec),
+                Err(msg) => {
+                    // GNU expands a failed getfilecon to the empty string,
+                    // reports the error on stderr and sets exit status 1.
+                    push_string_field(&mut out, b"", &spec);
+                    ctx.had_error.set(true);
+                    let _ = writeln!(
+                        io::stderr(),
+                        "find: getfilecon failed: {}: {msg}",
+                        quote_err_filename(&cur.raw)
+                    );
+                }
+            },
             'S' => {
                 let size = meta.len();
                 let ratio = if size == 0 {
@@ -4338,18 +4542,55 @@ fn ls_escape(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+fn ls_pad_right(out: &mut Vec<u8>, s: &str, width: &mut usize) {
+    out.extend(std::iter::repeat_n(b' ', width.saturating_sub(s.len())));
+    out.extend_from_slice(s.as_bytes());
+    if s.len() > *width {
+        *width = s.len();
+    }
+}
+
+fn ls_pad_left(out: &mut Vec<u8>, s: &str, width: usize) {
+    out.extend_from_slice(s.as_bytes());
+    out.extend(std::iter::repeat_n(b' ', width.saturating_sub(s.len())));
+}
+
+/// Decode `st_rdev` into `(major, minor)` using the platform's `dev_t` layout.
+#[cfg(unix)]
+fn rdev_major_minor(rdev: u64) -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let (maj, min) = dev_major_minor(rdev);
+        (maj as u64, min as u64)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ((rdev >> 24) & 0xff, rdev & 0xff_ffff)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        ((rdev >> 8) & 0xff, rdev & 0xff)
+    }
+}
+
+/// GNU listfile's six-month timestamp window: 6*30 days into the past and
+/// one hour of slop into the future.
+fn ls_is_recent(mtime: i64, now: i64) -> bool {
+    mtime >= now - 15_552_000 && mtime <= now + 3_600
+}
+
 fn format_ls(ctx: &Ctx, cur: &Current) -> Vec<u8> {
     let meta = cur.meta(&ctx.cfg);
     let (_, ino) = dev_ino(&meta);
     // GNU `find -ls` reports disk usage in 1K blocks, derived from st_blocks.
     let kblocks = blocks_512(&meta).div_ceil(2);
-    let now_secs = epoch_parts(SystemTime::now()).0;
+    let now_secs = epoch_parts(ctx.start_time).0;
     let mt = meta.modified().ok().map(local_time_parts);
     let date = match mt {
         Some(p) => {
-            // GNU -ls shows HH:MM for timestamps within the last six months
-            // (not in the future), and the year otherwise.
-            let recent = p.epoch <= now_secs && p.epoch >= now_secs - 15_778_476;
+            // GNU list_file: HH:MM for timestamps up to 6*30 days old and at
+            // most one hour in the future (NFS clock skew slop), else the year.
+            let recent = ls_is_recent(p.epoch, now_secs);
             if recent {
                 format!(
                     "{} {:>2} {:02}:{:02}",
@@ -4364,28 +4605,22 @@ fn format_ls(ctx: &Ctx, cur: &Current) -> Vec<u8> {
         }
         None => "??? ?? ????".to_string(),
     };
-    let owner = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            uid_display(meta.uid())
-        }
-        #[cfg(not(unix))]
-        {
-            "0".to_string()
-        }
+    #[cfg(unix)]
+    let (owner_name, owner_id) = {
+        use std::os::unix::fs::MetadataExt;
+        let uid = meta.uid();
+        (uid_name(uid), Some(uid))
     };
-    let group = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            gid_display(meta.gid())
-        }
-        #[cfg(not(unix))]
-        {
-            "0".to_string()
-        }
+    #[cfg(not(unix))]
+    let (owner_name, owner_id): (Option<&'static str>, Option<u32>) = (None, None);
+    #[cfg(unix)]
+    let (group_name, group_id) = {
+        use std::os::unix::fs::MetadataExt;
+        let gid = meta.gid();
+        (gid_name(gid), Some(gid))
     };
+    #[cfg(not(unix))]
+    let (group_name, group_id): (Option<&'static str>, Option<u32>) = (None, None);
     let nlink = {
         #[cfg(unix)]
         {
@@ -4397,20 +4632,94 @@ fn format_ls(ctx: &Ctx, cur: &Current) -> Vec<u8> {
             1u64
         }
     };
-    let mut out = format!(
-        "{:>9} {:>6} {} {:>3} {:<8} {:<8} {:>8} {} ",
-        ino,
-        kblocks,
-        mode_string(&meta),
-        nlink,
-        owner,
-        group,
-        meta.len(),
-        date,
-    )
-    .into_bytes();
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut w = ctx.ls_widths.borrow_mut();
+    ls_pad_right(&mut out, &ino.to_string(), &mut w.inode);
+    out.push(b' ');
+    ls_pad_right(&mut out, &kblocks.to_string(), &mut w.blocks);
+    out.push(b' ');
+    out.extend_from_slice(mode_string(&meta).as_bytes());
+    out.push(b' ');
+    ls_pad_right(&mut out, &nlink.to_string(), &mut w.nlink);
+    out.push(b' ');
+
+    // Owner: GNU widens owner_width before printing a resolved name; for an
+    // unknown numeric id it prints with a fixed width of 8 (plus the trailing
+    // space counted in the width update).
+    match owner_name {
+        Some(name) => {
+            let len = name.chars().count();
+            if len > w.owner {
+                w.owner = len;
+            }
+            ls_pad_left(&mut out, name, w.owner);
+            out.push(b' ');
+        }
+        None => {
+            let s = owner_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            out.extend_from_slice(s.as_bytes());
+            out.extend(std::iter::repeat_n(b' ', 8usize.saturating_sub(s.len())));
+            out.push(b' ');
+            let chars_out = 8usize.max(s.len()) + 1;
+            if chars_out > w.owner {
+                w.owner = chars_out;
+            }
+        }
+    }
+
+    // Group: resolved names widen group_width before printing; numeric ids
+    // are printed left-aligned in the current width.
+    match group_name {
+        Some(name) => {
+            let len = name.chars().count();
+            if len > w.group {
+                w.group = len;
+            }
+            ls_pad_left(&mut out, name, w.group);
+            out.push(b' ');
+        }
+        None => {
+            let s = group_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            ls_pad_left(&mut out, &s, w.group);
+            out.push(b' ');
+            if s.len() > w.group {
+                w.group = s.len();
+            }
+        }
+    }
+
+    // Size column, or GNU's `major, minor` pair for character/block devices.
+    #[cfg(unix)]
+    let dev_nums: Option<(u64, u64)> = {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let ft = meta.file_type();
+        if ft.is_char_device() || ft.is_block_device() {
+            Some(rdev_major_minor(meta.rdev()))
+        } else {
+            None
+        }
+    };
+    #[cfg(not(unix))]
+    let dev_nums: Option<(u64, u64)> = None;
+    if let Some((maj, min)) = dev_nums {
+        ls_pad_right(&mut out, &maj.to_string(), &mut w.major);
+        out.extend_from_slice(b", ");
+        ls_pad_right(&mut out, &min.to_string(), &mut w.minor);
+    } else {
+        ls_pad_right(&mut out, &meta.len().to_string(), &mut w.size);
+    }
+    out.push(b' ');
+    out.extend_from_slice(date.as_bytes());
+    out.push(b' ');
+    drop(w);
+
     out.extend_from_slice(&ls_escape(&cur.raw));
-    if cur.lstat.file_type().is_symlink() {
+    if meta.file_type().is_symlink() {
         if let Ok(t) = fs::read_link(&cur.path) {
             out.extend_from_slice(b" -> ");
             out.extend_from_slice(&ls_escape(&os_bytes(t.as_os_str())));
@@ -4418,6 +4727,88 @@ fn format_ls(ctx: &Ctx, cur: &Current) -> Vec<u8> {
     }
     out.push(b'\n');
     out
+}
+
+/// Query the SELinux security context of a file via the `security.selinux`
+/// extended attribute, mirroring libselinux's `lgetfilecon`/`getfilecon`
+/// (which themselves wrap `lgetxattr`/`getxattr`).
+#[cfg(target_os = "linux")]
+fn getxattr_selinux(path: &[u8], follow: bool) -> Result<Vec<u8>, i32> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_void};
+    extern "C" {
+        fn getxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+        ) -> isize;
+        fn lgetxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+        ) -> isize;
+    }
+    let cpath = CString::new(path).map_err(|_| 22)?; // EINVAL
+    let cname = b"security.selinux\0";
+    let mut buf = vec![0u8; 256];
+    let query =
+        |f: unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void, usize) -> isize,
+         buf: &mut Vec<u8>|
+         -> Result<Vec<u8>, i32> {
+            loop {
+                let r = unsafe {
+                    f(
+                        cpath.as_ptr(),
+                        cname.as_ptr() as *const c_char,
+                        buf.as_mut_ptr() as *mut c_void,
+                        buf.len(),
+                    )
+                };
+                if r >= 0 {
+                    let mut v = buf[..r as usize].to_vec();
+                    while v.last() == Some(&0) {
+                        v.pop();
+                    }
+                    return Ok(v);
+                }
+                let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == 34 && buf.len() < (1 << 20) {
+                    // ERANGE: grow the buffer and retry.
+                    buf.resize(buf.len() * 2, 0);
+                    continue;
+                }
+                return Err(errno);
+            }
+        };
+    match query(if follow { getxattr } else { lgetxattr }, &mut buf) {
+        Ok(v) => Ok(v),
+        // GNU's fallback_getfilecon() retries the link itself when following
+        // fails because the target does not exist.
+        Err(2) | Err(20) if follow => query(lgetxattr, &mut buf),
+        Err(e) => Err(e),
+    }
+}
+
+/// Result of a `%Z` lookup: the context on success, or the strerror text of
+/// the failure (GNU prints `getfilecon failed: '<path>': <reason>`).
+fn selinux_context(ctx: &Ctx, cur: &Current) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let follow =
+            ctx.cfg.follow == Follow::Always || (ctx.cfg.follow == Follow::Args && cur.depth == 0);
+        match getxattr_selinux(&cur.raw, follow) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(gnu_error_text(&io::Error::from_raw_os_error(e))),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // findutils built without libselinux stubs getfilecon with ENOTSUP.
+        let _ = (ctx, cur);
+        Err("Operation not supported".to_string())
+    }
 }
 
 /// Parse `/etc/passwd` or `/etc/group` style colon-separated id databases.
@@ -5022,5 +5413,49 @@ mod tests {
         assert_eq!(parse_cmp_prefix("+3").unwrap(), (Cmp::Greater, "3"));
         assert_eq!(parse_cmp_prefix("-3").unwrap(), (Cmp::Less, "3"));
         assert_eq!(parse_cmp_prefix("3").unwrap(), (Cmp::Equal, "3"));
+    }
+
+    #[test]
+    fn ls_timestamp_window_error_text_and_quoting() {
+        assert!(ls_is_recent(1_000_000, 1_000_000));
+        // 6*30 days into the past is inclusive; one second older is a year.
+        assert!(ls_is_recent(1_000_000 - 15_552_000, 1_000_000));
+        assert!(!ls_is_recent(1_000_000 - 15_552_001, 1_000_000));
+        // Up to one hour in the future still shows HH:MM.
+        assert!(ls_is_recent(1_000_000 + 3_600, 1_000_000));
+        assert!(!ls_is_recent(1_000_000 + 3_601, 1_000_000));
+
+        let e = io::Error::from_raw_os_error(2);
+        let text = gnu_error_text(&e);
+        assert!(!text.contains("os error"), "{text}");
+        assert!(!text.is_empty());
+        #[cfg(unix)]
+        assert_eq!(text, "No such file or directory");
+        assert_eq!(quote_err_filename(b"f"), "'f'");
+        assert_eq!(quote_err_filename(b"a b'c"), "'a b\\'c'");
+        assert_eq!(quote_err_filename(b"a\\b"), "'a\\\\b'");
+        assert_eq!(quote_err_filename(b"a\tb"), "'a\\tb'");
+    }
+
+    #[test]
+    fn ok_answer_first_char_matches_gnulib_yesno() {
+        for yes in [&b"y\n"[..], b"Y\n", b"yes\n", b"yolo", b"y"] {
+            assert!(ok_answer_accepts(yes), "{:?}", String::from_utf8_lossy(yes));
+        }
+        for no in [&b"n\n"[..], b"no\n", b" y\n", b"\ny\n", b""] {
+            assert!(!ok_answer_accepts(no), "{:?}", String::from_utf8_lossy(no));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn device_major_minor_encoding() {
+        assert_eq!(dev_major_minor(0x0103), (1, 3)); // /dev/null
+        assert_eq!(dev_major_minor(0x0ae5), (10, 229)); // /dev/fuse
+        assert_eq!(dev_major_minor(0x88_00), (136, 0)); // /dev/pts/0 pts major
+        let high = (0x3u64 << 8) | (0x1000u64 << 32) | 0x45;
+        assert_eq!(dev_major_minor(high), (0x1003, 0x45));
+        let (maj, min) = rdev_major_minor(0x0103);
+        assert_eq!((maj, min), (1, 3));
     }
 }
