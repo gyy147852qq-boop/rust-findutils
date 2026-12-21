@@ -94,6 +94,50 @@ touch -d '+30 minutes' "$LSF/future_half_hour" 2>/dev/null || true
 touch -d '181 days ago' "$LSF/old_181d" 2>/dev/null || true
 ln -s small.txt "$LSF/link_small" 2>/dev/null || true
 
+# T4 fixtures: -files0-from lists, TZ/DST mtimes, error paths, plain scripts.
+F0="$TMP/files0"
+mkdir -p "$F0/d1" "$F0/d2" "$F0/emptydir"
+printf 'one' > "$F0/d1/f1"
+printf 'two' > "$F0/d2/f2"
+: > "$F0/empty.list"
+printf '%s\0%s\0' "$F0/d1" "$F0/d2" > "$F0/two.list"
+printf '%s\0%s' "$F0/d1" "$F0/d2" > "$F0/no_tail.list"
+printf '%s\0\0%s\0' "$F0/d1" "$F0/d2" > "$F0/gap.list"
+printf '%s\0\0' "$F0/d1" > "$F0/trailing_gap.list"
+printf '%s\0' "$F0/missing_root" > "$F0/missing_entry.list"
+printf '\0' > "$F0/stdin_gap.list"
+
+TZF="$TMP/tzfix"
+mkdir -p "$TZF/spring" "$TZF/fall"
+: > "$TZF/spring/before_gap"
+: > "$TZF/spring/after_gap"
+TZ=UTC0 touch -t 202103140629.00 "$TZF/spring/before_gap" 2>/dev/null || true
+TZ=UTC0 touch -t 202103140631.00 "$TZF/spring/after_gap" 2>/dev/null || true
+: > "$TZF/fall/before_fall"
+: > "$TZF/fall/in_fall"
+: > "$TZF/fall/after_fall"
+TZ=UTC0 touch -t 202111070529.00 "$TZF/fall/before_fall" 2>/dev/null || true
+TZ=UTC0 touch -t 202111070531.00 "$TZF/fall/in_fall" 2>/dev/null || true
+TZ=UTC0 touch -t 202111070631.00 "$TZF/fall/after_fall" 2>/dev/null || true
+
+NONEMPTY="$TMP/nonempty_dir"
+mkdir -p "$NONEMPTY"
+printf 'x' > "$NONEMPTY/child"
+PRIVDIR="$TMP/priv_dir"
+mkdir -p "$PRIVDIR/sub"
+printf 'x' > "$PRIVDIR/sub/f"
+PLAIN_EXEC="$TMP/plain_exec_script"
+printf 'echo plain-script-ran\n' > "$PLAIN_EXEC"
+chmod 755 "$PLAIN_EXEC" 2>/dev/null || true
+NOEXEC_SCRIPT="$TMP/noexec_script"
+printf '#!/bin/sh\necho nope\n' > "$NOEXEC_SCRIPT"
+chmod 644 "$NOEXEC_SCRIPT" 2>/dev/null || true
+BAD_INTERP="$TMP/bad_interp_script"
+printf '#!/no/such/interpreter-rf\n' > "$BAD_INTERP"
+chmod 755 "$BAD_INTERP" 2>/dev/null || true
+CMDDIR="$TMP/cmd_dir"
+mkdir -p "$CMDDIR"
+
 PASS=0
 FAIL=0
 CMP_TMP="$TMP/cmp"
@@ -123,6 +167,43 @@ compare_find_full() {
   local desc="$1"; shift
   LC_ALL=C "$GNU_FIND" "$@" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
   LC_ALL=C "$RF_FIND" "$@" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
+  if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
+     && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
+     && [ "$g" = "$r" ]; then
+    PASS=$((PASS+1))
+    echo "PASS: $desc"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: $desc (gnu exit=$g, rust exit=$r)"
+    diff -u "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" | head -20
+    diff -u "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" | head -20
+  fi
+}
+
+# Like compare_find_full, but forces TZ for both binaries (for -newerXY
+# local-time and DST boundary checks).
+compare_find_tz_full() {
+  local desc="$1"; local tzval="$2"; shift 2
+  TZ="$tzval" LC_ALL=C "$GNU_FIND" "$@" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
+  TZ="$tzval" LC_ALL=C "$RF_FIND" "$@" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
+  if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
+     && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
+     && [ "$g" = "$r" ]; then
+    PASS=$((PASS+1))
+    echo "PASS: $desc"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: $desc (gnu exit=$g, rust exit=$r)"
+    diff -u "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" | head -20
+    diff -u "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" | head -20
+  fi
+}
+
+# Like compare_find_full, but feeds the given file to standard input.
+compare_find_file_stdin_full() {
+  local desc="$1"; local stdinfile="$2"; shift 2
+  LC_ALL=C "$GNU_FIND" "$@" <"$stdinfile" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
+  LC_ALL=C "$RF_FIND" "$@" <"$stdinfile" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
   if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
      && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
      && [ "$g" = "$r" ]; then
@@ -197,7 +278,42 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
     FAIL=$((FAIL+1))
     echo "FAIL: non-UTF-8 -fprintf format and octal (gnu exit=$FG, rust exit=$FR)"
   fi
+  # T4: diagnostics quote non-UTF-8 paths in C-locale style (\377, \n),
+  # including -delete failures, instead of emitting U+FFFD or raw newlines.
+  RAWMISS="$TMP/miss_$(printf '\377')"
+  compare_find_full "non-UTF-8 missing path diagnostic" "$RAWMISS"
+  RAW_NL_PATH="$TMP/miss_x"$'\n'"y"
+  compare_find_full "newline missing path diagnostic" "$RAW_NL_PATH"
+  DELDIR_RAW="$TMP/del_$(printf '\376')"
+  mkdir -p "$DELDIR_RAW"
+  printf 'x' > "$DELDIR_RAW/child"
+  compare_find_full "non-UTF-8 -delete error diagnostic" "$DELDIR_RAW" -maxdepth 0 -delete
 fi
+
+# -files0-from was added in GNU findutils 4.9.0; run only when supported.
+if "$GNU_FIND" -files0-from /dev/null -maxdepth 0 >/dev/null 2>&1; then
+  compare_find_full "files0-from empty list" -files0-from "$F0/empty.list" -print
+  compare_find_full "files0-from missing list" -files0-from "$F0/missing.list" -print
+  compare_find_full "files0-from two roots" -files0-from "$F0/two.list" -maxdepth 0 -print
+  compare_find_full "files0-from no trailing NUL" -files0-from "$F0/no_tail.list" -maxdepth 0 -print
+  compare_find_full "files0-from empty record middle" -files0-from "$F0/gap.list" -maxdepth 0 -print
+  compare_find_full "files0-from trailing empty record" -files0-from "$F0/trailing_gap.list" -maxdepth 0 -print
+  compare_find_full "files0-from missing entry continues" -files0-from "$F0/missing_entry.list" -maxdepth 0 -print
+  compare_find_full "files0-from directory list error" -files0-from "$F0/d1" -print
+  compare_find_full "files0-from extra operand" "$F0/d1" -files0-from "$F0/two.list" -print
+  compare_find_full "files0-from path after option" -files0-from "$F0/two.list" "$F0/d1" -print
+  compare_find_full "files0-from after option position" -maxdepth 0 -files0-from "$F0/two.list" -print
+  compare_find_full "files0-from leading --" -- -files0-from "$F0/two.list" -maxdepth 0 -print
+  compare_find_full "files0-from exec plus" -files0-from "$F0/two.list" -maxdepth 0 -exec echo {} +
+  compare_find_file_stdin_full "files0-from stdin list" "$F0/two.list" -files0-from - -maxdepth 0 -print
+  compare_find_file_stdin_full "files0-from stdin no trailing NUL" "$F0/no_tail.list" -files0-from - -maxdepth 0 -print
+  compare_find_file_stdin_full "files0-from stdin empty" /dev/null -files0-from - -print
+  compare_find_file_stdin_full "files0-from stdin empty record" "$F0/stdin_gap.list" -files0-from - -print
+  compare_find_file_stdin_full "files0-from stdin ok conflict" "$F0/two.list" -files0-from - -ok echo {} ';'
+  compare_find_file_stdin_full "files0-from stdin okdir conflict" "$F0/two.list" -files0-from - -okdir echo {} ';'
+  compare_find_file_stdin_full "files0-from same file ok conflict" "$F0/two.list" -files0-from "$F0/two.list" -ok echo {} ';'
+fi
+
 compare "default walk"                    "$T"
 compare "name glob"                       "$T" -name '*.txt'
 compare "iname glob"                      "$T" -iname '*.TXT'
@@ -337,6 +453,21 @@ compare "newerXY timezone NST"            "$T" -newermt '2020-01-02 00:00:00 NST
 compare "newerXY timezone NZDT"           "$T" -newermt '2020-01-02 00:00:00 NZDT' -type f -printf '%f\n'
 compare "newerXY relative month"          "$T" -newermt '1 month ago' -type f -printf '%f\n'
 compare "newerXY relative fortnight"      "$T" -newermt '2 fortnights ago' -type f -printf '%f\n'
+# T4: local time, TZ switching, explicit offsets and DST boundaries.
+compare_find_tz_full "newerXY NY local before gap" "America/New_York" "$TZF/spring" -type f -newermt '2021-03-14 01:30' -printf '%f\n'
+compare_find_tz_full "newerXY UTC same wall clock" "UTC0" "$TZF/spring" -type f -newermt '2021-03-14 01:30' -printf '%f\n'
+compare_find_tz_full "newerXY Kolkata half-hour zone" "Asia/Kolkata" "$TZF/spring" -type f -newermt '2021-03-14 12:00' -printf '%f\n'
+compare_find_tz_full "newerXY NY explicit -0500 offset" "America/New_York" "$TZF/spring" -type f -newermt '2021-03-14 01:30:00 -0500' -printf '%f\n'
+compare_find_tz_full "newerXY NY spring gap rejected" "America/New_York" "$TZF/spring" -newermt '2021-03-14 02:30'
+compare_find_tz_full "newerXY Berlin spring gap rejected" "Europe/Berlin" "$TZF/spring" -newermt '2021-03-28 02:30'
+compare_find_tz_full "newerXY UTC no spring gap" "UTC0" "$TZF/spring" -type f -newermt '2021-03-14 02:30' -printf '%f\n'
+compare_find_tz_full "newerXY NY fall ambiguity" "America/New_York" "$TZF/fall" -type f -newermt '2021-11-07 01:30' -printf '%f\n'
+compare_find_tz_full "newerXY NY fall EDT" "America/New_York" "$TZF/fall" -type f -newermt '2021-11-07 01:30 EDT' -printf '%f\n'
+compare_find_tz_full "newerXY NY fall EST" "America/New_York" "$TZF/fall" -type f -newermt '2021-11-07 01:30 EST' -printf '%f\n'
+compare_find_tz_full "newerXY UTC fall" "UTC0" "$TZF/fall" -type f -newermt '2021-11-07 01:30' -printf '%f\n'
+compare_find_tz_full "newerXY invalid date not-a-date" "America/New_York" "$TZF/spring" -newermt 'not-a-date'
+compare_find_tz_full "newerXY invalid calendar 2021-02-29" "UTC0" "$TZF/spring" -newermt '2021-02-29'
+compare_find_tz_full "newerXY invalid hour 25:00" "UTC0" "$TZF/spring" -newermt '2021-03-14 25:00'
 compare "neweram ref"                     "$T" -neweram "$T/new_b.dat"
 compare "newerct date"                    "$T" -newerct '2020-06-01 00:00:00'
 compare "perm symbolic exact"             "$T" -name a.txt -perm u=rw,g=r,o=r
@@ -406,8 +537,19 @@ else
 fi
 rm -f "$FLS_G" "$FLS_R"
 compare "quit"                            "$T" -name a.txt -print -quit
+# T4: -quit short-circuits both the expression and remaining traversal.
+compare_find_full "quit suppresses implicit print" "$T/a.txt" -quit
+compare_find_full "quit before print"             "$T/a.txt" -quit -print
+compare_find_full "quit under negation"           "$T/a.txt" ! -quit
+compare_find_full "quit after missing root"       "$TMP/no-such-quit" "$T/a.txt" -quit
 compare "true/false"                      "$T" -name a.txt -true -o -name b.log -false
 compare "missing path exit code"          "$TMP/does-not-exist"
+# T4: partial failure, -delete errors and unreadable directories.
+compare_find_full "missing root continues to valid root" "$TMP/no-such-partial" "$T/a.txt" -maxdepth 0 -print
+compare_find_full "delete non-empty directory error" "$NONEMPTY" -maxdepth 0 -delete
+chmod 000 "$PRIVDIR" 2>/dev/null || true
+compare_find_full "unreadable directory diagnostic" "$PRIVDIR" -print
+chmod 755 "$PRIVDIR" 2>/dev/null || true
 
 # -ls/-fls parity: GNU's six-month window (6*30 days, +1h future slop),
 # dynamic column widening, and `major, minor` for device nodes.
@@ -431,6 +573,13 @@ compare_find_full "exec missing command ;"    "$T" -name a.txt -exec /no/such/cm
 compare_find_full "exec missing command +"    "$T" -name a.txt -exec /no/such/cmd-rf {} +
 compare_find_full "exec signal ;"             "$T" -name a.txt -exec sh -c 'kill -TERM $$' {} ';'
 compare_find_full "exec signal +"             "$T" -name a.txt -exec sh -c 'kill -KILL $$' {} +
+# T4: non-zero child exits, non-executable targets and ENOEXEC sh fallback.
+compare_find_full "exec child exit 3 ;"       "$T/a.txt" -exec sh -c 'exit 3' {} ';'
+compare_find_full "exec child exit 3 +"       "$T/a.txt" -exec sh -c 'exit 3' {} +
+compare_find_full "exec non-executable file ;" "$T/a.txt" -exec "$NOEXEC_SCRIPT" {} ';'
+compare_find_full "exec non-executable file +" "$T/a.txt" -exec "$NOEXEC_SCRIPT" {} +
+compare_find_full "exec plain script fallback ;" "$T/a.txt" -exec "$PLAIN_EXEC" {} ';'
+compare_find_full "exec plain script fallback +" "$T/a.txt" -exec "$PLAIN_EXEC" {} +
 
 # Interactive -ok: prompt shape, yesno answers, child stdin, -okdir path.
 compare_find_stdin() {
@@ -694,6 +843,18 @@ compare_xargs_full "bad -d hex overflow"        "a\n" -d '\x100' -n1 echo
 compare_xargs_full "bad -d octal overflow"      "a\n" -d '\777' -n1 echo
 compare_xargs_full "bad -d hex trailing"        "a\n" -d '\xZZ' -n1 echo
 compare_xargs_full "bad -d empty"               "a\n" -d '' -n1 echo
+# T4: signal/255 aborts, partial failure, spawn failures and ENOEXEC fallback.
+compare_xargs_full "signal aborts remaining batches" "a\nb\n" -n1 sh -c 'if [ "$1" = a ]; then kill -TERM $$; fi; echo ran:$1' _
+compare_xargs_full "exit 255 aborts remaining batches" "a\nb\n" -n1 sh -c 'if [ "$1" = a ]; then exit 255; fi; echo ran:$1' _
+compare_xargs_full "child exit 4 continues batches" "a\nb\n" -n1 sh -c 'echo "ran:$1"; exit 4' _
+compare_xargs_full "spawn bad shebang"          "a\n" "$BAD_INTERP"
+compare_xargs_full "spawn non-executable command" "a\n" "$NOEXEC_SCRIPT"
+compare_xargs_full "spawn directory command"    "a\n" "$CMDDIR"
+compare_xargs_full "spawn plain script fallback" "a\n" "$PLAIN_EXEC"
+if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+  # Directory input makes getc fail; GNU treats the read error as EOF.
+  compare_xargs_full "-a directory read error as EOF" "" -a "$F0/emptydir" echo
+fi
 
 if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
   compare_xargs_full "non-UTF-8 default argv" "a\\xffb\n" printf '<%s>'
@@ -707,6 +868,12 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
   compare_xargs_full "non-UTF-8 CLI -I pattern" "line\n" -I $'R\xff' printf '[%s]' $'aR\xffb'
   compare_xargs_full "non-UTF-8 CLI -E sentinel" $'a\nSTOP\xff\nb\n' -E $'STOP\xff' printf '<%s>'
   compare_xargs_full "non-UTF-8 CLI -t trace" "" -t printf '<%s>' $'pre\xff'
+  # T4: raw high-byte delimiters and raw diagnostics.
+  compare_xargs_full "non-UTF-8 raw -d accepted" "abc\n" -d $'\377' -n1 printf '<%s>\n'
+  compare_xargs_full "non-UTF-8 raw -d invalid diagnostic" "a\n" -d "$(printf 'a\377')" -n1 echo
+  compare_xargs_full "non-UTF-8 raw long option diagnostic" "a\n" $'--zz\xff' echo
+  compare_xargs_full "non-UTF-8 raw missing command diagnostic" "a\n" "$TMP/no_$(printf '\377')cmd"
+  compare_xargs_full "non-UTF-8 CLI -a missing file diagnostic" "" -a "$TMP/miss_in_$(printf '\377')" echo
 fi
 
 # -o (--open-tty) needs a controlling terminal; exercise it under `script`

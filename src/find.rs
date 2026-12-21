@@ -241,6 +241,15 @@ impl Expr {
         }
     }
 
+    fn uses_ok(&self) -> bool {
+        match self {
+            Expr::Leaf(Leaf::Exec(e)) => e.ok,
+            Expr::Leaf(_) => false,
+            Expr::And(a, b) | Expr::Or(a, b) | Expr::Comma(a, b) => a.uses_ok() || b.uses_ok(),
+            Expr::Not(a) => a.uses_ok(),
+        }
+    }
+
     fn collect_plus_execs<'a>(&'a self, out: &mut Vec<&'a ExecAction>) {
         match self {
             Expr::Leaf(Leaf::Exec(e)) if e.plus => out.push(e),
@@ -265,6 +274,10 @@ struct ParserState {
     pos: usize,
     cfg: FindConfig,
     regextype: RegexSyntax,
+    files0_from_raw: Option<Vec<u8>>,
+    /// Name of the most recently parsed predicate/option, for GNU's
+    /// "possible unquoted pattern after predicate" diagnostic.
+    last_pred: String,
 }
 
 impl ParserState {
@@ -361,6 +374,15 @@ impl ParserState {
         if tok == ")" {
             return Err("unexpected `)'".to_string());
         }
+        if tok.starts_with('-') {
+            self.last_pred = tok.clone();
+        }
+        if tok == "-files0-from" {
+            let raw = self.take_arg_raw(&tok)?;
+            self.cfg.files0_from = Some(String::from_utf8_lossy(&raw).into_owned());
+            self.files0_from_raw = Some(raw);
+            return Ok(Expr::Leaf(Leaf::True));
+        }
         if tok == "-maxdepth" || tok == "-mindepth" {
             let v = self.take_arg(&tok)?;
             let n: usize = v
@@ -406,7 +428,16 @@ impl ParserState {
             return Ok(Expr::Leaf(Leaf::True));
         }
         if !tok.starts_with('-') {
-            return Err(format!("paths must precede expression: `{tok}'"));
+            let mut msg = format!("paths must precede expression: `{tok}'");
+            if let Some(t) = self.tokens.get(self.pos.wrapping_sub(1)) {
+                if Path::new(&os_from_raw(&t.raw)).exists() {
+                    msg.push_str(&format!(
+                        "\nfind: possible unquoted pattern after predicate `{}'?",
+                        self.last_pred
+                    ));
+                }
+            }
+            return Err(msg);
         }
 
         let leaf = match tok.as_str() {
@@ -1366,9 +1397,14 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    fn report(&self, path: &str, err: &io::Error) {
+    fn report(&self, raw: &[u8], err: &io::Error) {
         self.had_error.set(true);
-        let _ = writeln!(io::stderr(), "find: '{path}': {}", gnu_error_text(err));
+        let _ = writeln!(
+            io::stderr(),
+            "find: {}: {}",
+            quote_err_filename(raw),
+            gnu_error_text(err)
+        );
     }
 
     fn report_stdout_error(&self, err: &io::Error) {
@@ -1390,8 +1426,12 @@ impl Ctx {
             return;
         }
         failed.push(name.to_vec());
-        let disp = String::from_utf8_lossy(name);
-        let _ = writeln!(io::stderr(), "find: '{disp}': {}", gnu_error_text(err));
+        let _ = writeln!(
+            io::stderr(),
+            "find: {}: {}",
+            quote_err_filename(name),
+            gnu_error_text(err)
+        );
     }
 
     fn write_out(&self, bytes: &[u8]) {
@@ -1465,7 +1505,7 @@ fn gnu_error_text(err: &io::Error) -> String {
 
 /// Quote a file name for diagnostics like GNU's `safely_quote_err_filename`
 /// in the C locale (single quotes, C-style escapes for special characters).
-fn quote_err_filename(raw: &[u8]) -> String {
+pub(crate) fn quote_err_filename(raw: &[u8]) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('\'');
     let mut i = 0;
@@ -1550,6 +1590,7 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
     };
     let mut roots: Vec<Vec<u8>> = Vec::new();
     let mut files0_from_raw: Option<Vec<u8>> = None;
+    let mut last_pred = "(".to_string();
     let mut i = 0;
     // Leading options (-H/-L/-P/-O/-D/-files0-from).
     while i < raw_args.len() {
@@ -1579,15 +1620,21 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
             let next = &raw_args[i + 1];
             cfg.files0_from = Some(String::from_utf8_lossy(next).into_owned());
             files0_from_raw = Some(next.clone());
+            last_pred = "-files0-from".to_string();
             i += 2;
+        } else if a == b"--" {
+            // GNU ignores a leading `--` option terminator.
+            i += 1;
         } else if a.starts_with(b"-O") {
             i += 1;
         } else {
             break;
         }
     }
-    // Paths: everything until first expression token.
-    while i < raw_args.len() {
+    // Paths: everything until first expression token. GNU parses
+    // `-files0-from` as a global option inside the expression, so any
+    // operand following it is a "paths must precede expression" error.
+    while files0_from_raw.is_none() && i < raw_args.len() {
         let a = raw_args[i].as_slice();
         if a == b"-" || a.is_empty() {
             break;
@@ -1610,6 +1657,8 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
         pos: 0,
         cfg,
         regextype: RegexSyntax::Emacs,
+        files0_from_raw: None,
+        last_pred,
     };
     // No expression at all: implicit `-print` (matches `.` recursively by default).
     let expr = if p.tokens.is_empty() {
@@ -1633,6 +1682,21 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
     }
     let mut cfg = p.cfg;
     let mut expr = expr;
+    let files0_from_raw = files0_from_raw.or_else(|| p.files0_from_raw.take());
+    // GNU: starting points on the command line cannot be combined with
+    // -files0-from (diagnosed after the expression parses).
+    if !roots.is_empty() && files0_from_raw.is_some() {
+        let _ = writeln!(
+            io::stderr(),
+            "find: extra operand {}",
+            quote_err_filename(&roots[0])
+        );
+        let _ = writeln!(
+            io::stderr(),
+            "find: file operands cannot be combined with -files0-from"
+        );
+        return 1;
+    }
     if !expr.has_action() {
         expr = Expr::And(
             Box::new(expr),
@@ -1642,32 +1706,86 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
     if expr.uses_delete() {
         cfg.depth_first = true;
     }
-    if roots.is_empty() && cfg.files0_from.is_none() {
+    if roots.is_empty() && files0_from_raw.is_none() {
         roots.push(b".".to_vec());
     }
 
+    let mut files0_error = false;
     if let Some(source) = &files0_from_raw {
-        let data = if source.as_slice() == b"-" {
-            let mut buf = Vec::new();
-            if let Err(e) = io::stdin().read_to_end(&mut buf) {
-                let _ = writeln!(io::stderr(), "find: -: {e}");
+        let uses_ok = expr.uses_ok();
+        let from_stdin = source.as_slice() == b"-";
+        if from_stdin && uses_ok {
+            let _ = writeln!(
+                io::stderr(),
+                "find: option -files0-from reading from standard input cannot be combined with -ok, -okdir\n"
+            );
+            return 1;
+        }
+        let mut data = Vec::new();
+        if from_stdin {
+            if let Err(e) = io::stdin().read_to_end(&mut data) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "find: '(standard input)': read error: {}",
+                    gnu_error_text(&e)
+                );
                 return 1;
             }
-            buf
         } else {
-            match fs::read(os_from_raw(source)) {
-                Ok(b) => b,
+            let path = os_from_raw(source);
+            let mut f = match fs::File::open(&path) {
+                Ok(f) => f,
                 Err(e) => {
-                    let p = String::from_utf8_lossy(source);
-                    let _ = writeln!(io::stderr(), "find: '{p}': {e}");
+                    let _ = writeln!(
+                        io::stderr(),
+                        "find: cannot open {} for reading: {}",
+                        quote_err_filename(source),
+                        gnu_error_text(&e)
+                    );
                     return 1;
                 }
+            };
+            if let Err(e) = f.read_to_end(&mut data) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "find: {}: read error: {}",
+                    quote_err_filename(source),
+                    gnu_error_text(&e)
+                );
+                return 1;
             }
+            if uses_ok && same_as_stdin(Path::new(&path)) {
+                let _ = writeln!(
+                    io::stderr(),
+                    "find: option -files0-from: standard input must not refer to the same file when combined with -ok, -okdir: {}\n",
+                    quote_err_filename(source)
+                );
+                return 1;
+            }
+        }
+        let qname = if from_stdin {
+            "'(standard input)'".to_string()
+        } else {
+            quote_err_filename(source)
         };
-        for chunk in data.split(|&b| b == 0) {
-            if !chunk.is_empty() {
+        let mut record = 0usize;
+        let mut start = 0usize;
+        while start < data.len() {
+            let (chunk, next) = match data[start..].iter().position(|&b| b == 0) {
+                Some(off) => (&data[start..start + off], start + off + 1),
+                None => (&data[start..], data.len()),
+            };
+            record += 1;
+            if chunk.is_empty() {
+                let _ = writeln!(
+                    io::stderr(),
+                    "find: {qname}:{record}: invalid zero-length file name"
+                );
+                files0_error = true;
+            } else {
                 roots.push(chunk.to_vec());
             }
+            start = next;
         }
     }
 
@@ -1681,7 +1799,7 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
 
     let ctx = Ctx {
         cfg,
-        had_error: Cell::new(false),
+        had_error: Cell::new(files0_error),
         quit: Cell::new(false),
         pruned: Cell::new(false),
         current: RefCell::new(None),
@@ -1729,13 +1847,32 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
     }
 }
 
+/// Whether `path` refers to the same open file as standard input (used for
+/// GNU's -files0-from / -ok conflict check).
+#[cfg(unix)]
+fn same_as_stdin(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(a) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(b) = fs::metadata("/dev/stdin") else {
+        return false;
+    };
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_as_stdin(_path: &Path) -> bool {
+    false
+}
+
 fn walk_root(ctx: &Ctx, expr: &Expr, root: &[u8], follow_arg: bool) {
     let root_display = String::from_utf8_lossy(root).into_owned();
     let path = PathBuf::from(os_from_raw(root));
     let lstat = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) => {
-            ctx.report(&root_display, &e);
+            ctx.report(root, &e);
             return;
         }
     };
@@ -1761,7 +1898,7 @@ fn walk_root(ctx: &Ctx, expr: &Expr, root: &[u8], follow_arg: bool) {
     let m = match stat_for_descend() {
         Ok(m) => m,
         Err(e) => {
-            ctx.report(&root_display, &e);
+            ctx.report(root, &e);
             return;
         }
     };
@@ -1854,7 +1991,7 @@ fn process(
                         Ok(e) => e,
                         Err(e) => {
                             if !ctx.cfg.ignore_readdir_race {
-                                ctx.report(&display, &e);
+                                ctx.report(&raw, &e);
                             }
                             continue;
                         }
@@ -1868,7 +2005,7 @@ fn process(
                         Ok(m) => m,
                         Err(e) => {
                             if !ctx.cfg.ignore_readdir_race {
-                                ctx.report(&child_display, &e);
+                                ctx.report(&child_raw, &e);
                             }
                             continue;
                         }
@@ -1890,7 +2027,7 @@ fn process(
             }
             Err(e) => {
                 if !ctx.cfg.ignore_readdir_race {
-                    ctx.report(&display, &e);
+                    ctx.report(&raw, &e);
                 }
             }
         }
@@ -1928,6 +2065,11 @@ fn build_descend_meta(ctx: &Ctx, path: &Path, lstat: &Metadata) -> Option<Metada
 }
 
 fn eval(expr: &Expr, ctx: &Ctx) -> bool {
+    // GNU's -quit exits immediately from the predicate itself; stop
+    // evaluating any remaining tests/actions of the current expression.
+    if ctx.quit.get() {
+        return true;
+    }
     match expr {
         Expr::Leaf(l) => eval_leaf(l, ctx),
         Expr::And(a, b) => eval(a, ctx) && eval(b, ctx),
@@ -2277,7 +2419,12 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
                 Ok(()) => true,
                 Err(e) => {
                     ctx.had_error.set(true);
-                    let _ = writeln!(io::stderr(), "find: cannot delete '{}': {e}", cur.display);
+                    let _ = writeln!(
+                        io::stderr(),
+                        "find: cannot delete {}: {}",
+                        quote_err_filename(&cur.raw),
+                        gnu_error_text(&e)
+                    );
                     false
                 }
             }
@@ -2382,23 +2529,20 @@ fn eval_exec(act: &ExecAction, ctx: &Ctx, cur: &Current) -> bool {
         if act.ok && !confirm_ok(&act.template_raw[0], &cur.raw) {
             return false;
         }
-        let mut cmd = Command::new(&args[0]);
-        cmd.args(&args[1..]);
-        if act.ok {
-            // GNU closes/reopens stdin on /dev/null in the child of -ok/-okdir
-            // so it cannot consume answers meant for find; -exec inherits it.
-            cmd.stdin(Stdio::null());
-        }
-        if act.dir {
-            let parent = cur
-                .path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("."));
-            cmd.current_dir(parent);
-        }
-        match cmd.status() {
+        // GNU closes/reopens stdin on /dev/null in the child of -ok/-okdir
+        // so it cannot consume answers meant for find; -exec inherits it.
+        let cwd = if act.dir {
+            Some(
+                cur.path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            )
+        } else {
+            None
+        };
+        match run_external(&args, act.ok, cwd.as_deref()) {
             Ok(st) => {
                 report_child_status(ctx, &args[0], &st, false);
                 st.success()
@@ -2502,12 +2646,8 @@ pub fn flush_exec(ctx: &Ctx, act: &ExecAction) {
         args.push(os_from_raw(t));
     }
     args.extend(pending);
-    let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..]);
-    if let Some(dir) = act.pending_dir.borrow_mut().take() {
-        cmd.current_dir(dir);
-    }
-    match cmd.status() {
+    let cwd = act.pending_dir.borrow_mut().take();
+    match run_external(&args, false, cwd.as_deref()) {
         Ok(st) => {
             if !st.success() {
                 report_child_status(ctx, &args[0], &st, true);
@@ -2524,6 +2664,42 @@ pub fn flush_exec(ctx: &Ctx, act: &ExecAction) {
             );
         }
     }
+}
+
+/// Run an external command, retrying through `/bin/sh` when the exec fails
+/// with ENOEXEC, like execvp(3) (used by GNU find for executable text files
+/// without a `#!` line).
+fn run_external(
+    args: &[OsString],
+    stdin_null: bool,
+    current_dir: Option<&Path>,
+) -> io::Result<std::process::ExitStatus> {
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..]);
+    if stdin_null {
+        cmd.stdin(Stdio::null());
+    }
+    if let Some(d) = current_dir {
+        cmd.current_dir(d);
+    }
+    let err = match cmd.status() {
+        Ok(st) => return Ok(st),
+        Err(e) => e,
+    };
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(8) {
+        let mut sh = Command::new("/bin/sh");
+        sh.arg(&args[0]);
+        sh.args(&args[1..]);
+        if stdin_null {
+            sh.stdin(Stdio::null());
+        }
+        if let Some(d) = current_dir {
+            sh.current_dir(d);
+        }
+        return sh.status();
+    }
+    Err(err)
 }
 
 struct TmParts {
@@ -2785,8 +2961,52 @@ fn local_time_parts(t: SystemTime) -> TmParts {
     utc_parts(secs, nsec)
 }
 
-/// Convert local wall-clock fields to Unix seconds.
-fn local_to_epoch(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+/// Convert local wall-clock fields to Unix seconds. Returns `None` for a
+/// wall-clock time that does not exist in the local timezone (the DST
+/// spring-forward gap), matching GNU parse_datetime's mktime check.
+fn local_to_epoch(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<i64> {
+    let naive = days_from_civil(year, month, day) * 86400
+        + hour as i64 * 3600
+        + minute as i64 * 60
+        + second as i64;
+    let off = local_offset_at(naive);
+    let guess = naive - off;
+    let off2 = local_offset_at(guess);
+    for cand in [guess, naive - off2] {
+        let p = local_time_parts(from_epoch_parts(cand, 0));
+        if p.year == year
+            && p.month == month
+            && p.day == day
+            && p.hour == hour
+            && p.minute == minute
+            && p.second == second
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Lenient local-time conversion used for internal day starts where GNU
+/// does not reject gap times (normalizes forward like mktime).
+fn local_to_epoch_lenient(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> i64 {
+    if let Some(t) = local_to_epoch(year, month, day, hour, minute, second) {
+        return t;
+    }
     let naive = days_from_civil(year, month, day) * 86400
         + hour as i64 * 3600
         + minute as i64 * 60
@@ -2803,7 +3023,7 @@ fn local_to_epoch(year: i64, month: u32, day: u32, hour: u32, minute: u32, secon
 
 fn start_of_local_day(t: SystemTime) -> SystemTime {
     let p = local_time_parts(t);
-    from_epoch_parts(local_to_epoch(p.year, p.month, p.day, 0, 0, 0), 0)
+    from_epoch_parts(local_to_epoch_lenient(p.year, p.month, p.day, 0, 0, 0), 0)
 }
 
 /// Format a UTC offset as `+HHMM` / `-HHMM`.
@@ -3257,7 +3477,7 @@ fn finish_date_with_clock(
                 + second as i64
                 - off
         }
-        None => local_to_epoch(year, month, day, hour, minute, second),
+        None => local_to_epoch(year, month, day, hour, minute, second)?,
     };
     Some(from_epoch_parts(epoch, nanos))
 }
@@ -3536,7 +3756,7 @@ fn parse_absolute_date(s: &str) -> Option<SystemTime> {
                             + se as i64
                             - off
                     }
-                    None => local_to_epoch(today.year, today.month, today.day, h, mi, se),
+                    None => local_to_epoch(today.year, today.month, today.day, h, mi, se)?,
                 };
                 return Some(from_epoch_parts(epoch, ns));
             }
@@ -3558,7 +3778,7 @@ fn parse_absolute_date(s: &str) -> Option<SystemTime> {
                             + se as i64
                             - off
                     }
-                    None => local_to_epoch(today.year, today.month, today.day, h, mi, se),
+                    None => local_to_epoch(today.year, today.month, today.day, h, mi, se)?,
                 };
                 return Some(from_epoch_parts(epoch, ns));
             }
@@ -3683,7 +3903,7 @@ fn shift_local_months(base: SystemTime, months: i64) -> Option<SystemTime> {
     let month = (month_index.rem_euclid(12) + 1) as u32;
     let day_num = days_from_civil(year, month, 1).checked_add(p.day as i64 - 1)?;
     let (year, month, day) = civil_from_days(day_num);
-    let epoch = local_to_epoch(year, month, day, p.hour, p.minute, p.second);
+    let epoch = local_to_epoch(year, month, day, p.hour, p.minute, p.second)?;
     Some(from_epoch_parts(epoch, p.nsec))
 }
 
@@ -3693,7 +3913,7 @@ fn shift_local_days(base: SystemTime, days: i64) -> Option<SystemTime> {
     let p = local_time_parts(base);
     let day_num = days_from_civil(p.year, p.month, p.day).checked_add(days)?;
     let (year, month, day) = civil_from_days(day_num);
-    let epoch = local_to_epoch(year, month, day, p.hour, p.minute, p.second);
+    let epoch = local_to_epoch(year, month, day, p.hour, p.minute, p.second)?;
     Some(from_epoch_parts(epoch, p.nsec))
 }
 
@@ -3735,7 +3955,7 @@ fn date_with_clock(
     second: u32,
     nanos: u32,
     offset: Option<i64>,
-) -> SystemTime {
+) -> Option<SystemTime> {
     let p = local_time_parts(base);
     let epoch = match offset {
         Some(off) => {
@@ -3745,9 +3965,9 @@ fn date_with_clock(
                 + second as i64
                 - off
         }
-        None => local_to_epoch(p.year, p.month, p.day, hour, minute, second),
+        None => local_to_epoch(p.year, p.month, p.day, hour, minute, second)?,
     };
-    from_epoch_parts(epoch, nanos)
+    Some(from_epoch_parts(epoch, nanos))
 }
 
 fn clock_then_end(c: &mut DateCursor, base: SystemTime) -> Option<SystemTime> {
@@ -3758,7 +3978,7 @@ fn clock_then_end(c: &mut DateCursor, base: SystemTime) -> Option<SystemTime> {
     if c.pos != c.bytes.len() {
         return None;
     }
-    Some(date_with_clock(base, h, mi, se, ns, offset))
+    date_with_clock(base, h, mi, se, ns, offset)
 }
 
 fn weekday_base(wd: u32, mode: i8) -> SystemTime {
@@ -3782,7 +4002,7 @@ fn weekday_base(wd: u32, mode: i8) -> SystemTime {
     };
     let days = days_from_civil(today.year, today.month, today.day) + delta;
     let (year, month, day) = civil_from_days(days);
-    from_epoch_parts(local_to_epoch(year, month, day, 0, 0, 0), 0)
+    from_epoch_parts(local_to_epoch_lenient(year, month, day, 0, 0, 0), 0)
 }
 
 /// Parse GNU-style relative time expressions: `now`/`today`/`yesterday`/
@@ -3822,19 +4042,19 @@ fn parse_relative_datetime(s: &str) -> Option<SystemTime> {
                 let now = SystemTime::now();
                 c.skip_spaces();
                 if c.pos == c.bytes.len() {
-                    return Some(date_with_clock(now, hour, 0, 0, 0, None));
+                    return date_with_clock(now, hour, 0, 0, 0, None);
                 }
                 let tz_save = c.pos;
                 if let Some(off) = parse_tz_opt(&mut c) {
                     c.skip_spaces();
                     if c.pos == c.bytes.len() {
-                        return Some(date_with_clock(now, hour, 0, 0, 0, Some(off)));
+                        return date_with_clock(now, hour, 0, 0, 0, Some(off));
                     }
                     return None;
                 }
                 c.pos = tz_save;
                 if matches!(c.peek(), Some(b'+') | Some(b'-')) {
-                    let base = date_with_clock(now, hour, 0, 0, 0, None);
+                    let base = date_with_clock(now, hour, 0, 0, 0, None)?;
                     let terms = parse_relative_terms(&mut c)?;
                     let shifted = apply_terms(base, &terms)?;
                     c.skip_spaces();
@@ -5085,7 +5305,7 @@ mod tests {
             (2020, 1, 2, 3, 4, 5, 500_000_000)
         );
         // round-trips through the local timezone
-        assert_eq!(local_to_epoch(2020, 1, 2, 3, 4, 5), secs);
+        assert_eq!(local_to_epoch(2020, 1, 2, 3, 4, 5), Some(secs));
         assert!(parse_date_string("not-a-date").is_none());
         assert!(parse_date_string("2020-13-40").is_none());
     }
@@ -5157,7 +5377,7 @@ mod tests {
         assert_eq!(parse_time_unit("fortnights"), Some(RelUnit::Fortnight));
         // Calendar month/year shifts keep local clock fields and let
         // out-of-range days normalize into the next month (GNU behavior).
-        let base = from_epoch_parts(local_to_epoch(2020, 1, 31, 12, 0, 0), 0);
+        let base = from_epoch_parts(local_to_epoch(2020, 1, 31, 12, 0, 0).unwrap(), 0);
         let parts_after = |terms: &[(i64, RelUnit)]| {
             let p = local_time_parts(apply_terms(base, terms).unwrap());
             (p.year, p.month, p.day, p.hour, p.minute)
@@ -5172,7 +5392,7 @@ mod tests {
             parts_after(&[(1, RelUnit::Day), (1, RelUnit::Month)]),
             (2020, 3, 3, 12, 0)
         );
-        let leap = from_epoch_parts(local_to_epoch(2020, 2, 29, 12, 0, 0), 0);
+        let leap = from_epoch_parts(local_to_epoch(2020, 2, 29, 12, 0, 0).unwrap(), 0);
         let p = local_time_parts(apply_terms(leap, &[(1, RelUnit::Year)]).unwrap());
         assert_eq!((p.year, p.month, p.day, p.hour), (2021, 3, 1, 12));
         // noon / midnight stand alone as today 12:00 / 00:00 local and work
@@ -5435,6 +5655,9 @@ mod tests {
         assert_eq!(quote_err_filename(b"a b'c"), "'a b\\'c'");
         assert_eq!(quote_err_filename(b"a\\b"), "'a\\\\b'");
         assert_eq!(quote_err_filename(b"a\tb"), "'a\\tb'");
+        assert_eq!(quote_err_filename(b"a\nb"), "'a\\nb'");
+        assert_eq!(quote_err_filename(b"a\xffb"), "'a\\377b'");
+        assert_eq!(quote_err_filename(b"d\xfeb"), "'d\\376b'");
     }
 
     #[test]

@@ -257,6 +257,8 @@ exited 255; 125 if killed by a signal; 126 if COMMAND cannot be run;
 struct CliError {
     msg: String,
     hint: bool,
+    /// Optional raw-byte diagnostics (for arguments that are not valid UTF-8).
+    raw: Option<Vec<u8>>,
 }
 
 impl CliError {
@@ -264,13 +266,19 @@ impl CliError {
         CliError {
             msg: msg.into(),
             hint: true,
+            raw: None,
         }
     }
     fn die(msg: impl Into<String>) -> Self {
         CliError {
             msg: msg.into(),
             hint: false,
+            raw: None,
         }
+    }
+    fn with_raw(mut self, raw: Vec<u8>) -> Self {
+        self.raw = Some(raw);
+        self
     }
 }
 
@@ -387,6 +395,13 @@ fn c_strtoul(s: &[u8], base: u32) -> (u64, usize) {
 /// GNU `get_char_oct_or_hex_escape` diagnostics for `-d` escapes.
 fn parse_oct_or_hex_escape(s: &[u8]) -> Result<u8, CliError> {
     let s_str = String::from_utf8_lossy(s).into_owned();
+    let make_raw = |suffix: &[u8]| -> Vec<u8> {
+        let mut v = b"Invalid escape sequence ".to_vec();
+        v.extend_from_slice(s);
+        v.extend_from_slice(b" in input delimiter specification");
+        v.extend_from_slice(suffix);
+        v
+    };
     let (base, p_start, is_hex) = if s[1] == b'x' {
         (16u32, 2usize, true)
     } else if s[1].is_ascii_digit() {
@@ -394,28 +409,38 @@ fn parse_oct_or_hex_escape(s: &[u8]) -> Result<u8, CliError> {
     } else {
         return Err(CliError::die(format!(
             "Invalid escape sequence {s_str} in input delimiter specification."
-        )));
+        ))
+        .with_raw(make_raw(b".")));
     };
     let (val, consumed) = c_strtoul(&s[p_start..], base);
     if val > u8::MAX as u64 {
         let max = if is_hex { "ff" } else { "377" };
         return Err(CliError::die(format!(
             "Invalid escape sequence {s_str} in input delimiter specification; character values must not exceed {max}."
+        ))
+        .with_raw(make_raw(
+            format!("; character values must not exceed {max}.").as_bytes(),
         )));
     }
     let end = p_start + consumed;
     if end < s.len() {
         let trailing = String::from_utf8_lossy(&s[end..]).into_owned();
+        let mut suffix = b"; trailing characters ".to_vec();
+        suffix.extend_from_slice(&s[end..]);
+        suffix.extend_from_slice(b" not recognised.");
         return Err(CliError::die(format!(
             "Invalid escape sequence {s_str} in input delimiter specification; trailing characters {trailing} not recognised."
-        )));
+        ))
+        .with_raw(make_raw(&suffix)));
     }
     Ok(val as u8)
 }
 
 /// Parse GNU xargs `-d` delimiter specifications with GNU diagnostics.
-fn parse_delim(val: &str) -> Result<u8, CliError> {
-    let bytes = val.as_bytes();
+/// Takes the raw argument bytes: GNU accepts any single byte (even one that
+/// is not valid UTF-8) as a delimiter.
+fn parse_delim(val: &[u8]) -> Result<u8, CliError> {
+    let bytes = val;
     if bytes.len() == 1 {
         return Ok(bytes[0]);
     }
@@ -432,9 +457,16 @@ fn parse_delim(val: &str) -> Result<u8, CliError> {
             _ => return parse_oct_or_hex_escape(bytes),
         }
     }
+    let lossy = String::from_utf8_lossy(val);
+    let mut raw = b"Invalid input delimiter specification ".to_vec();
+    raw.extend_from_slice(val);
+    raw.extend_from_slice(
+        b": the delimiter must be either a single character or an escape sequence starting with \\.",
+    );
     Err(CliError::die(format!(
-        "Invalid input delimiter specification {val}: the delimiter must be either a single character or an escape sequence starting with \\."
-    )))
+        "Invalid input delimiter specification {lossy}: the delimiter must be either a single character or an escape sequence starting with \\."
+    ))
+    .with_raw(raw))
 }
 
 fn warn_exclusive(option: &str, offending: &str) {
@@ -616,8 +648,17 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, CliError> {
                     Some(eq) => (&bytes[..eq], Some(&bytes[eq + 1..])),
                     None => (bytes, None),
                 };
-            let name_str = std::str::from_utf8(name_bytes)
-                .map_err(|_| CliError::usage(format!("unrecognized option '{lossy}'")))?;
+            let name_str = match std::str::from_utf8(name_bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    let mut raw = b"unrecognized option '".to_vec();
+                    raw.extend_from_slice(bytes);
+                    raw.push(b'\'');
+                    return Err(
+                        CliError::usage(format!("unrecognized option '{lossy}'")).with_raw(raw)
+                    );
+                }
+            };
             let canon = resolve_long_option(name_str, &lossy)?;
             let kind = long_arg_kind(canon);
             if kind == LongArg::None && attached.is_some() {
@@ -652,8 +693,8 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, CliError> {
                     o.input_file = Some(lossy_bytes(&v));
                 }
                 "--delimiter" => {
-                    let v = lossy_bytes(&value.unwrap_or_default());
-                    let d = parse_delim(&v)?;
+                    let raw = value.unwrap_or_default();
+                    let d = parse_delim(&raw)?;
                     o.delimiter = Some(d);
                     o.null = d == 0;
                 }
@@ -776,7 +817,7 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, CliError> {
                             o.input_file = Some(v);
                         }
                         b'd' => {
-                            let d = parse_delim(&v)?;
+                            let d = parse_delim(&owned)?;
                             o.delimiter = Some(d);
                             o.null = d == 0;
                         }
@@ -1736,32 +1777,25 @@ fn run_one(args: &[Arg], opts: &XargsOptions, slot: usize, slot_var: Option<&OsS
             .join(" ");
         let _ = writeln!(io::stderr(), "{line}");
     }
-    let prog = args[0].to_lossy();
-    let mut cmd = Command::new(args[0].to_os_string());
-    for a in &args[1..] {
-        cmd.arg(a.to_os_string());
-    }
-    if opts.open_tty {
+    // Open the replacement stdin before spawning; GNU fails here with
+    // status 1 (and no command output) when there is no controlling tty.
+    let tty: Option<File> = if opts.open_tty {
         let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
         match File::open(tty) {
-            Ok(f) => {
-                cmd.stdin(Stdio::from(f));
-            }
+            Ok(f) => Some(f),
             Err(e) => {
                 let _ = writeln!(io::stderr(), "xargs: {tty}: {}", strerror_text(&e));
                 return 1;
             }
         }
     } else {
-        cmd.stdin(Stdio::null());
-    }
-    if let Some(var) = slot_var {
-        cmd.env(var, slot.to_string());
-    }
-    match cmd.status() {
-        Ok(st) => status_code(st, &prog),
+        None
+    };
+    let prog_bytes = args[0].as_bytes();
+    match spawn_child(args, slot, slot_var, tty.as_ref()) {
+        Ok(st) => status_code(st, prog_bytes),
         Err(e) => {
-            let _ = writeln!(io::stderr(), "xargs: {}: {}", prog, strerror_text(&e));
+            print_raw_err(&[b"xargs: ", prog_bytes, b": ", strerror_text(&e).as_bytes()]);
             if e.kind() == io::ErrorKind::NotFound {
                 127
             } else {
@@ -1771,14 +1805,83 @@ fn run_one(args: &[Arg], opts: &XargsOptions, slot: usize, slot_var: Option<&OsS
     }
 }
 
-fn status_code(st: ExitStatus, prog: &str) -> i32 {
-    match st.code() {
-        Some(c) => normalize_exit(c),
+/// Spawn one xargs child, retrying through `/bin/sh` on ENOEXEC like
+/// execvp(3) (GNU xargs uses execvp for command scripts without `#!`).
+fn spawn_child(
+    args: &[Arg],
+    slot: usize,
+    slot_var: Option<&OsStr>,
+    tty: Option<&File>,
+) -> io::Result<ExitStatus> {
+    let mut cmd = build_child_command(args, slot, slot_var, tty, None);
+    let err = match cmd.status() {
+        Ok(st) => return Ok(st),
+        Err(e) => e,
+    };
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(8) {
+        let sh = OsStr::new("/bin/sh");
+        let mut cmd = build_child_command(args, slot, slot_var, tty, Some(sh));
+        return cmd.status();
+    }
+    Err(err)
+}
+
+fn build_child_command(
+    args: &[Arg],
+    slot: usize,
+    slot_var: Option<&OsStr>,
+    tty: Option<&File>,
+    via_sh: Option<&OsStr>,
+) -> Command {
+    let mut cmd = if let Some(sh) = via_sh {
+        let mut c = Command::new(sh);
+        c.arg(args[0].to_os_string());
+        c
+    } else {
+        Command::new(args[0].to_os_string())
+    };
+    for a in &args[1..] {
+        cmd.arg(a.to_os_string());
+    }
+    match tty {
+        Some(f) => match f.try_clone() {
+            Ok(clone) => {
+                cmd.stdin(Stdio::from(clone));
+            }
+            Err(_) => {
+                cmd.stdin(Stdio::null());
+            }
+        },
         None => {
-            let _ = writeln!(io::stderr(), "xargs: {prog}: terminated by signal");
-            125
+            cmd.stdin(Stdio::null());
         }
     }
+    if let Some(var) = slot_var {
+        cmd.env(var, slot.to_string());
+    }
+    cmd
+}
+
+fn status_code(st: ExitStatus, prog: &[u8]) -> i32 {
+    if let Some(c) = st.code() {
+        if c == 255 {
+            print_raw_err(&[b"xargs: ", prog, b": exited with status 255; aborting"]);
+            return 124;
+        }
+        return normalize_exit(c);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = st.signal() {
+            let msg = format!(": terminated by signal {sig}");
+            print_raw_err(&[b"xargs: ", prog, msg.as_bytes()]);
+            return 125;
+        }
+    }
+    print_raw_err(&[b"xargs: ", prog, b": terminated by signal"]);
+    125
 }
 
 fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions, slot_var: Option<&OsStr>) -> i32 {
@@ -1793,7 +1896,7 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions, slot_var: Option
                 return 1;
             }
             agg.merge(c);
-            if c == 124 || c == 126 || c == 127 {
+            if matches!(c, 124..=127) {
                 break;
             }
         }
@@ -1828,7 +1931,7 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions, slot_var: Option
                 break;
             }
             let c = run_one(&job, &o, slot, slot_var_thread.as_deref());
-            if c < 0 || c == 124 {
+            if c < 0 || matches!(c, 124..=127) {
                 stop_flag.store(true, Ordering::SeqCst);
             }
             let _ = tx.send(c);
@@ -1868,7 +1971,7 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions, slot_var: Option
         }
         agg.merge(c);
         done += 1;
-        if c == 124 {
+        if matches!(c, 124..=127) {
             stop.store(true, Ordering::SeqCst);
         }
     }
@@ -1903,7 +2006,11 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
     } = match parse_args_os(&args) {
         Ok(v) => v,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "xargs: {}", e.msg);
+            if let Some(raw) = &e.raw {
+                print_raw_err(&[b"xargs: ", raw]);
+            } else {
+                let _ = writeln!(io::stderr(), "xargs: {}", e.msg);
+            }
             if e.hint {
                 let _ = writeln!(io::stderr(), "Try 'xargs --help' for more information.");
             }
@@ -1956,8 +2063,8 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
                 Err(e) => {
                     let _ = writeln!(
                         io::stderr(),
-                        "xargs: Cannot open input file '{}': {}",
-                        a.to_lossy(),
+                        "xargs: Cannot open input file {}: {}",
+                        crate::find::quote_err_filename(a.as_bytes()),
                         strerror_text(&e)
                     );
                     return 1;
@@ -2012,14 +2119,12 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
         return 1;
     }
     let mut input = Vec::new();
-    let read_res = match input_src {
-        InputSrc::File(mut file) => file.read_to_end(&mut input).map(|_| ()),
-        InputSrc::Stdin => io::stdin().lock().read_to_end(&mut input).map(|_| ()),
+    // GNU xargs reads with getc()/getdelim() and treats I/O errors as EOF
+    // (e.g. `-a DIR` runs the command with empty input and exits 0).
+    let _ = match input_src {
+        InputSrc::File(mut file) => file.read_to_end(&mut input),
+        InputSrc::Stdin => io::stdin().lock().read_to_end(&mut input),
     };
-    if let Err(e) = read_res {
-        let _ = writeln!(io::stderr(), "xargs: failed to read input: {e}");
-        return 1;
-    }
     let eof_bytes = eof.as_ref().map(|a| a.as_bytes());
     let rep_bytes = replace.as_ref().map(|a| a.as_bytes());
     // read_line()/read_string() stop with "argument line too long" once an
@@ -2058,6 +2163,16 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
         return 1;
     }
     code
+}
+
+/// Write a diagnostic composed of raw byte fragments plus a newline.
+fn print_raw_err(parts: &[&[u8]]) {
+    let stderr = io::stderr();
+    let mut h = stderr.lock();
+    for p in parts {
+        let _ = h.write_all(p);
+    }
+    let _ = h.write_all(b"\n");
 }
 
 fn strerror_text(e: &io::Error) -> String {
@@ -2184,45 +2299,54 @@ mod tests {
 
     #[test]
     fn delimiter_escapes_and_slot_var() {
-        assert_eq!(parse_delim("\\72").unwrap(), b':');
-        assert_eq!(parse_delim("\\x3a").unwrap(), b':');
-        assert_eq!(parse_delim("\\n").unwrap(), b'\n');
-        assert_eq!(parse_delim("\\a").unwrap(), 0x07);
-        assert_eq!(parse_delim("\\b").unwrap(), 0x08);
-        assert_eq!(parse_delim("\\f").unwrap(), 0x0c);
-        assert_eq!(parse_delim("\\v").unwrap(), 0x0b);
-        assert_eq!(parse_delim("\\r").unwrap(), b'\r');
-        assert_eq!(parse_delim("\\t").unwrap(), b'\t');
-        assert_eq!(parse_delim("\\t"), parse_delim("\\t"));
-        assert_eq!(parse_delim("\\\\").unwrap(), b'\\');
-        assert_eq!(parse_delim("\\0").unwrap(), 0);
-        assert_eq!(parse_delim("\\101").unwrap(), b'A');
+        assert_eq!(parse_delim(b"\\72").unwrap(), b':');
+        assert_eq!(parse_delim(b"\\x3a").unwrap(), b':');
+        assert_eq!(parse_delim(b"\\n").unwrap(), b'\n');
+        assert_eq!(parse_delim(b"\\a").unwrap(), 0x07);
+        assert_eq!(parse_delim(b"\\b").unwrap(), 0x08);
+        assert_eq!(parse_delim(b"\\f").unwrap(), 0x0c);
+        assert_eq!(parse_delim(b"\\v").unwrap(), 0x0b);
+        assert_eq!(parse_delim(b"\\r").unwrap(), b'\r');
+        assert_eq!(parse_delim(b"\\t").unwrap(), b'\t');
+        assert_eq!(parse_delim(b"\\t"), parse_delim(b"\\t"));
+        assert_eq!(parse_delim(b"\\\\").unwrap(), b'\\');
+        assert_eq!(parse_delim(b"\\0").unwrap(), 0);
+        assert_eq!(parse_delim(b"\\101").unwrap(), b'A');
         // GNU treats a bare \x as NUL and accepts 0x-prefixed hex after \x.
-        assert_eq!(parse_delim("\\x").unwrap(), 0);
-        assert_eq!(parse_delim("\\x0").unwrap(), 0);
-        assert_eq!(parse_delim("\\x000041").unwrap(), b'A');
-        let e = parse_delim("ab").unwrap_err();
+        assert_eq!(parse_delim(b"\\x").unwrap(), 0);
+        assert_eq!(parse_delim(b"\\x0").unwrap(), 0);
+        assert_eq!(parse_delim(b"\\x000041").unwrap(), b'A');
+        // Raw single bytes above 0x7f are valid delimiters (byte-oriented,
+        // not decoded through UTF-8).
+        assert_eq!(parse_delim(&[0xff]).unwrap(), 0xff);
+        assert_eq!(parse_delim(&[0x80]).unwrap(), 0x80);
+        let e = parse_delim(b"a\xff").unwrap_err();
+        assert_eq!(
+            e.raw.as_deref(),
+            Some(&b"Invalid input delimiter specification a\xff: the delimiter must be either a single character or an escape sequence starting with \\."[..])
+        );
+        let e = parse_delim(b"ab").unwrap_err();
         assert_eq!(
             e.msg,
             "Invalid input delimiter specification ab: the delimiter must be either a single character or an escape sequence starting with \\."
         );
         assert!(!e.hint);
-        let e = parse_delim("\\q").unwrap_err();
+        let e = parse_delim(b"\\q").unwrap_err();
         assert_eq!(
             e.msg,
             "Invalid escape sequence \\q in input delimiter specification."
         );
-        let e = parse_delim("\\xZZ").unwrap_err();
+        let e = parse_delim(b"\\xZZ").unwrap_err();
         assert_eq!(
             e.msg,
             "Invalid escape sequence \\xZZ in input delimiter specification; trailing characters ZZ not recognised."
         );
-        let e = parse_delim("\\777").unwrap_err();
+        let e = parse_delim(b"\\777").unwrap_err();
         assert_eq!(
             e.msg,
             "Invalid escape sequence \\777 in input delimiter specification; character values must not exceed 377."
         );
-        let e = parse_delim("\\x100").unwrap_err();
+        let e = parse_delim(b"\\x100").unwrap_err();
         assert_eq!(
             e.msg,
             "Invalid escape sequence \\x100 in input delimiter specification; character values must not exceed ff."

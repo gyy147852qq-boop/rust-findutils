@@ -76,6 +76,10 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 fn run_find(args: &[&str]) -> Output {
     Command::new(FIND).args(args).output().unwrap()
 }
@@ -102,6 +106,48 @@ fn run_xargs(args: &[String], stdin_data: &[u8]) -> Output {
 
 fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
+}
+
+fn run_find_stdin(args: &[&str], stdin_data: &[u8]) -> Output {
+    let mut child = Command::new(FIND)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Err(e) = child.stdin.as_mut().unwrap().write_all(stdin_data) {
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "failed writing stdin: {e}"
+        );
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+fn run_find_raw(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new(FIND).args(args).output().unwrap()
+}
+
+#[cfg(unix)]
+fn run_xargs_raw(args: &[&std::ffi::OsStr], stdin_data: &[u8]) -> Output {
+    let mut child = Command::new(XARGS)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Err(e) = child.stdin.as_mut().unwrap().write_all(stdin_data) {
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "failed writing stdin: {e}"
+        );
+    }
+    child.wait_with_output().unwrap()
 }
 
 /// A portable "echo" prefix: `echo` on Unix, `cmd /C echo` on Windows.
@@ -3784,4 +3830,732 @@ fn find_output_write_errors_report_and_exit_one() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("No such file or directory"), "stderr={err}");
     assert!(!err.contains("os error"), "stderr={err}");
+}
+
+#[test]
+fn find_files0_from_empty_missing_and_zero_length_entries() {
+    let t = TempTree::new("files0");
+    t.file("p1.txt", "1");
+    t.file("p2.txt", "2");
+    t.file("sp ace.txt", "3");
+    let p1 = t.s("p1.txt");
+    let p2 = t.s("p2.txt");
+    let spaced = t.s("sp ace.txt");
+
+    // An empty list processes zero starting points (it does not fall back to
+    // the current directory), both for the implicit -print and explicit ones.
+    let empty = t.path("empty.list");
+    fs::write(&empty, b"").unwrap();
+    let empty_s = empty.to_string_lossy().into_owned();
+    let o = run_find(&["-files0-from", &empty_s, "-print"]);
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert!(o.stdout.is_empty());
+    assert!(o.stderr.is_empty());
+    let o = run_find(&["-files0-from", &empty_s]);
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert!(o.stdout.is_empty());
+
+    // A missing list file is a fatal usage error naming the file.
+    let missing = t.path("nope.list");
+    let missing_s = missing.to_string_lossy().into_owned();
+    let o = run_find(&["-files0-from", &missing_s, "-print"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.starts_with("find: cannot open '"), "stderr={err}");
+    assert!(err.contains("nope.list' for reading: "), "stderr={err}");
+    assert!(!err.contains("os error"), "stderr={err}");
+
+    // NUL-separated records work without a trailing NUL and with spaces.
+    let list = t.path("ok.list");
+    fs::write(&list, format!("{p1}\0{spaced}\0{p2}")).unwrap();
+    let list_s = list.to_string_lossy().into_owned();
+    let o = run_find(&["-files0-from", &list_s, "-maxdepth", "0", "-print"]);
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(out_lines(&o), vec![p1.clone(), spaced.clone(), p2.clone()]);
+
+    // A zero-length record between/near other records is diagnosed with its
+    // 1-based record number, the other records are still processed, and the
+    // final exit status is 1.
+    let gap = t.path("gap.list");
+    fs::write(&gap, format!("{p1}\0\0{p2}\0\0")).unwrap();
+    let gap_s = gap.to_string_lossy().into_owned();
+    let o = run_find(&["-files0-from", &gap_s, "-maxdepth", "0", "-print"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(out_lines(&o), vec![p1.clone(), p2.clone()]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("gap.list':2: invalid zero-length file name"),
+        "stderr={err}"
+    );
+    assert!(
+        err.contains("gap.list':4: invalid zero-length file name"),
+        "stderr={err}"
+    );
+    assert_eq!(err.lines().count(), 2, "stderr={err}");
+    assert!(!err.contains("os error"), "stderr={err}");
+
+    // A trailing NUL alone does not create an extra empty record.
+    let trailing = t.path("trailing.list");
+    fs::write(&trailing, format!("{p1}\0")).unwrap();
+    let trailing_s = trailing.to_string_lossy().into_owned();
+    let o = run_find(&["-files0-from", &trailing_s, "-maxdepth", "0", "-print"]);
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(out_lines(&o), vec![p1]);
+    assert!(o.stderr.is_empty());
+}
+
+#[test]
+fn find_files0_from_stdin_and_ok_conflict() {
+    let t = TempTree::new("files0stdin");
+    t.file("p1.txt", "1");
+    t.file("p2.txt", "2");
+    let p1 = t.s("p1.txt");
+    let p2 = t.s("p2.txt");
+
+    // `-files0-from -` reads NUL-separated names from standard input.
+    let input = format!("{p1}\0{p2}");
+    let o = run_find_stdin(
+        &["-files0-from", "-", "-maxdepth", "0", "-print"],
+        input.as_bytes(),
+    );
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(out_lines(&o), vec![p1.clone(), p2.clone()]);
+    assert!(o.stderr.is_empty());
+
+    // Empty stdin produces no roots and succeeds.
+    let o = run_find_stdin(&["-files0-from", "-", "-print"], b"");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert!(o.stdout.is_empty());
+
+    // A lone NUL is an invalid zero-length record on stdin.
+    let o = run_find_stdin(&["-files0-from", "-", "-print"], b"\0");
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "find: '(standard input)':1: invalid zero-length file name\n"
+    );
+
+    // `-ok`/`-okdir` need the controlling terminal for answers and cannot be
+    // combined with a root list that also comes from standard input.
+    for pred in ["-ok", "-okdir"] {
+        let o = run_find_stdin(&["-files0-from", "-", pred, "echo", "{}", ";"], b"");
+        assert_eq!(o.status.code(), Some(1), "pred={pred}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains(
+                "option -files0-from reading from standard input cannot be combined with -ok, -okdir"
+            ),
+            "pred={pred} stderr={err}"
+        );
+    }
+
+    // Other actions are fine with stdin-sourced roots.
+    let o = run_find_stdin(
+        &["-files0-from", "-", "-maxdepth", "0", "-printf", "%p\n"],
+        format!("{p1}\0").as_bytes(),
+    );
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(out_lines(&o), vec![p1]);
+}
+
+#[test]
+fn find_files0_from_operand_combination_and_exec() {
+    let t = TempTree::new("files0ops");
+    t.file("p1.txt", "1");
+    t.file("p2.txt", "2");
+    let p1 = t.s("p1.txt");
+    let p2 = t.s("p2.txt");
+    let list = t.path("roots.list");
+    fs::write(&list, format!("{p1}\0{p2}\0")).unwrap();
+    let list_s = list.to_string_lossy().into_owned();
+
+    // Starting points before -files0-from are rejected.
+    let o = run_find(&[&p1, "-files0-from", &list_s, "-print"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("extra operand '"), "stderr={err}");
+    assert!(
+        err.contains("file operands cannot be combined with -files0-from"),
+        "stderr={err}"
+    );
+
+    // A path appearing after -files0-from is parsed as expression syntax.
+    let o = run_find(&["-files0-from", &list_s, &p1, "-print"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("paths must precede expression: `"),
+        "stderr={err}"
+    );
+    assert!(
+        err.contains("possible unquoted pattern after predicate `-files0-from'?"),
+        "stderr={err}"
+    );
+
+    // -files0-from is accepted in the predicate position after options.
+    let o = run_find(&["-maxdepth", "0", "-files0-from", &list_s, "-print"]);
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(out_lines(&o), vec![p1.clone(), p2.clone()]);
+
+    // A leading `--` ends option parsing and is otherwise ignored.
+    let o = run_find(&["--", "-files0-from", &list_s, "-maxdepth", "0", "-print"]);
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(out_lines(&o), vec![p1.clone(), p2.clone()]);
+
+    // `-exec ... {} +` is allowed with -files0-from and batches the roots.
+    let mut cmd = Command::new(FIND);
+    cmd.arg("-files0-from")
+        .arg(&list_s)
+        .args(["-maxdepth", "0", "-exec"])
+        .args(echo_cmd())
+        .args(["{}", "+"]);
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert!(o.stderr.is_empty(), "stderr={:?}", o.stderr);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("p1.txt") && text.contains("p2.txt"), "{text}");
+    assert_eq!(text.lines().count(), 1, "stdout={text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn find_files0_from_unix_read_error_and_ok_same_stdin() {
+    let t = TempTree::new("files0unix");
+    t.file("p1.txt", "1");
+    let p1 = t.s("p1.txt");
+    let list = t.path("roots.list");
+    fs::write(&list, format!("{p1}\0")).unwrap();
+    let list_s = list.to_string_lossy().into_owned();
+
+    // A directory passed as the root list fails on read with its own message.
+    let dir = t.path("dir.list");
+    fs::create_dir(&dir).unwrap();
+    let dir_s = dir.to_string_lossy().into_owned();
+    let o = run_find(&["-files0-from", &dir_s, "-print"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("dir.list': read error: "), "stderr={err}");
+    assert!(!err.contains("os error"), "stderr={err}");
+
+    // When -ok/-okdir is active, stdin must not be the same file as the list.
+    for pred in ["-ok", "-okdir"] {
+        let stdin = fs::File::open(&list).unwrap();
+        let o = Command::new(FIND)
+            .args(["-files0-from", &list_s, pred, "echo", "{}", ";"])
+            .stdin(Stdio::from(stdin))
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "pred={pred}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains(
+                "option -files0-from: standard input must not refer to the same file when combined with -ok, -okdir:"
+            ),
+            "pred={pred} stderr={err}"
+        );
+        assert!(err.contains("roots.list'"), "pred={pred} stderr={err}");
+    }
+}
+
+#[test]
+fn find_quit_short_circuits_expression_and_traversal() {
+    let t = TempTree::new("quit");
+    t.file("a.txt", "x");
+    t.file("b.txt", "y");
+    let a = t.s("a.txt");
+    let b = t.s("b.txt");
+
+    // -quit stops immediately: the implicit -print appended to the expression
+    // is not evaluated, and explicit -print after it never runs.
+    let o = run_find(&[&a, "-quit"]);
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert!(o.stdout.is_empty());
+    assert!(o.stderr.is_empty());
+
+    let o = run_find(&[&a, "-quit", "-print"]);
+    assert!(o.status.success());
+    assert!(o.stdout.is_empty());
+
+    let o = run_find(&[&a, "-print", "-quit"]);
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec![a.clone()]);
+
+    let o = run_find(&[&a, "!", "-quit"]);
+    assert!(o.status.success());
+    assert!(o.stdout.is_empty());
+
+    // Traversal stops at the first root: a later existing root is not visited,
+    // but a missing root already reported keeps exit status 1.
+    let list = t.path("roots.list");
+    fs::write(&list, format!("{a}\0{b}\0")).unwrap();
+    let list_s = list.to_string_lossy().into_owned();
+    let o = run_find(&["-files0-from", &list_s, "-print", "-quit"]);
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(out_lines(&o), vec![a.clone()]);
+
+    // A missing first root is diagnosed and traversal continues to the next
+    // root, which prints before -quit fires; the error keeps exit status 1.
+    let missing = t.s("missing.txt");
+    let o = run_find(&[&missing, &b, "-print", "-quit"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(out_lines(&o), vec![b.clone()]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("missing.txt'"), "stderr={err}");
+
+    // With only the implicit -print, -quit on the missing root records the
+    // error and stops before any later root can print.
+    let o = run_find(&[&missing, &b, "-quit"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty(), "stdout={:?}", o.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn find_newer_xy_tz_local_dst_offsets_and_invalid() {
+    fn set_mtime(path: &std::path::Path, secs: u64) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        file.set_modified(when).unwrap();
+    }
+    let run = |root: &str, tz: &str, spec: &str| {
+        Command::new(FIND)
+            .env("TZ", tz)
+            .args([root, "-type", "f", "-newermt", spec, "-printf", "%f\n"])
+            .output()
+            .unwrap()
+    };
+
+    // Spring-forward fixture: 2021-03-14 06:29 and 06:31 UTC, i.e. around
+    // 01:30 EST / 02:30 EDT (the 02:30 wall-clock hour does not exist).
+    let spring = TempTree::new("tzspring");
+    spring.file("before_gap", "x");
+    spring.file("after_gap", "x");
+    set_mtime(&spring.path("before_gap"), 1_615_703_340);
+    set_mtime(&spring.path("after_gap"), 1_615_703_460);
+    let root = spring.root_s();
+
+    // 01:30 local in New York is 06:30 UTC (-05); only the 06:31 file is newer.
+    let o = run(&root, "America/New_York", "2021-03-14 01:30");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(sorted(out_lines(&o)), vec!["after_gap"]);
+
+    // The same wall-clock string in UTC is 01:30 UTC, so both files are newer.
+    let o = run(&root, "UTC0", "2021-03-14 01:30");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(sorted(out_lines(&o)), vec!["after_gap", "before_gap"]);
+
+    // A half-hour zone: 12:00 IST is 06:30 UTC, again selecting only 06:31.
+    let o = run(&root, "Asia/Kolkata", "2021-03-14 12:00");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(sorted(out_lines(&o)), vec!["after_gap"]);
+
+    // An explicit numeric offset overrides the local zone.
+    let o = run(&root, "America/New_York", "2021-03-14 01:30:00 -0500");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(sorted(out_lines(&o)), vec!["after_gap"]);
+
+    // A wall-clock time inside the spring-forward gap is rejected, matching
+    // GNU (mktime would otherwise silently normalize it to 03:30).
+    for (tz, spec) in [
+        ("America/New_York", "2021-03-14 02:30"),
+        ("Europe/Berlin", "2021-03-28 02:30"),
+    ] {
+        let o = run(&root, tz, spec);
+        assert_eq!(o.status.code(), Some(1), "tz={tz} spec={spec}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            format!("find: I cannot figure out how to interpret '{spec}' as a date or time\n")
+        );
+    }
+    // The same string is a valid UTC time because UTC has no DST gaps.
+    let o = run(&root, "UTC0", "2021-03-14 02:30");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(sorted(out_lines(&o)), vec!["after_gap", "before_gap"]);
+
+    // Fall-back fixture: 05:29, 05:31 and 06:31 UTC on 2021-11-07; 01:30
+    // occurs twice in New York (05:30 EDT then 06:30 EST).
+    let fall = TempTree::new("tzfall");
+    fall.file("before_fall", "x");
+    fall.file("in_fall", "x");
+    fall.file("after_fall", "x");
+    set_mtime(&fall.path("before_fall"), 1_636_262_940);
+    set_mtime(&fall.path("in_fall"), 1_636_263_060);
+    set_mtime(&fall.path("after_fall"), 1_636_266_660);
+    let root = fall.root_s();
+
+    // Ambiguous local time resolves to its first occurrence (EDT, 05:30 UTC).
+    let o = run(&root, "America/New_York", "2021-11-07 01:30");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(sorted(out_lines(&o)), vec!["after_fall", "in_fall"]);
+    // Disambiguating with EDT gives the same instant...
+    let o = run(&root, "America/New_York", "2021-11-07 01:30 EDT");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(sorted(out_lines(&o)), vec!["after_fall", "in_fall"]);
+    // ...while EST selects the second occurrence (06:30 UTC).
+    let o = run(&root, "America/New_York", "2021-11-07 01:30 EST");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(sorted(out_lines(&o)), vec!["after_fall"]);
+    // In UTC the same string is long before every fixture.
+    let o = run(&root, "UTC0", "2021-11-07 01:30");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(
+        sorted(out_lines(&o)),
+        vec!["after_fall", "before_fall", "in_fall"]
+    );
+
+    // Invalid dates report the same wording and exit 1, regardless of TZ.
+    for spec in ["not-a-date", "2021-02-29", "2021-03-14 25:00"] {
+        let o = run(&root, "America/New_York", spec);
+        assert_eq!(o.status.code(), Some(1), "spec={spec}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            format!("find: I cannot figure out how to interpret '{spec}' as a date or time\n")
+        );
+    }
+}
+
+#[test]
+fn find_delete_failure_and_partial_missing_errors() {
+    let t = TempTree::new("delfail");
+    t.dir("full");
+    t.file("full/child.txt", "x");
+    t.file("ok.txt", "x");
+
+    // Deleting a non-empty directory fails with GNU's quoting and message,
+    // without Rust's "(os error N)" suffix, and exits 1.
+    let full = t.s("full");
+    let o = run_find(&[&full, "-maxdepth", "0", "-delete"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.starts_with("find: cannot delete '"), "stderr={err}");
+    assert!(err.contains("full'"), "stderr={err}");
+    assert!(err.to_lowercase().contains("empty"), "stderr={err}");
+    assert!(!err.contains("os error"), "stderr={err}");
+
+    // A missing starting point reports the error, continues with the next
+    // root, and leaves the process exit status at 1.
+    let missing = t.s("missing_root");
+    let ok = t.s("ok.txt");
+    let o = run_find(&[&missing, &ok, "-maxdepth", "0", "-print"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(out_lines(&o), vec![ok]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.starts_with("find: '"), "stderr={err}");
+    assert!(err.contains("missing_root': "), "stderr={err}");
+    assert!(!err.contains("os error"), "stderr={err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn find_exec_script_fallback_and_non_exec_failures() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TempTree::new("execscript");
+    t.file("a.txt", "x");
+    let path = t.s("a.txt");
+
+    // A plain executable file without a shebang hits ENOEXEC; find falls back
+    // to /bin/sh just like GNU's execvp.
+    let plain = t.path("plain_exec");
+    fs::write(&plain, "echo plain-fallback-ok\n").unwrap();
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
+    let plain_s = plain.to_string_lossy().into_owned();
+    for term in [";", "+"] {
+        let o = run_find(&[&path, "-exec", &plain_s, "{}", term]);
+        assert!(o.status.success(), "term={term} stderr={:?}", o.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "plain-fallback-ok\n",
+            "term={term}"
+        );
+        assert!(o.stderr.is_empty(), "term={term} stderr={:?}", o.stderr);
+    }
+
+    // A non-executable file fails to spawn; `;` keeps find's exit status 0
+    // while `{} +` makes it 1.
+    let noexec = t.path("noexec.sh");
+    fs::write(&noexec, "#!/bin/sh\necho nope\n").unwrap();
+    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o644)).unwrap();
+    let noexec_s = noexec.to_string_lossy().into_owned();
+    for (term, code) in [(";", 0), ("+", 1)] {
+        let o = run_find(&[&path, "-exec", &noexec_s, "{}", term]);
+        assert_eq!(o.status.code(), Some(code), "term={term}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("noexec.sh': "), "term={term} stderr={err}");
+        assert!(
+            err.contains("Permission denied"),
+            "term={term} stderr={err}"
+        );
+        assert!(!err.contains("os error"), "term={term} stderr={err}");
+    }
+
+    // A child that exits non-zero without a signal is not reported as an error
+    // message; only the `+` form propagates failure into find's exit status.
+    for (term, code) in [(";", 0), ("+", 1)] {
+        let o = run_find(&[&path, "-exec", "sh", "-c", "exit 7", "{}", term]);
+        assert_eq!(o.status.code(), Some(code), "term={term}");
+        assert!(o.stdout.is_empty());
+        assert!(o.stderr.is_empty(), "term={term} stderr={:?}", o.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn find_non_utf8_error_paths_are_c_locale_escaped() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let t = TempTree::new("rawdiag");
+    let base = t.root_s().into_bytes();
+
+    // Missing non-UTF-8 path: GNU's C-locale quoting escapes the stray byte
+    // as \377 instead of emitting U+FFFD or raw invalid bytes.
+    let mut raw_missing = base.clone();
+    raw_missing.extend_from_slice(b"/miss_\xff");
+    let arg = OsStr::from_bytes(&raw_missing);
+    let o = run_find_raw(&[arg]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        contains_bytes(&o.stderr, b"miss_\\377': "),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!contains_bytes(&o.stderr, &[0xef, 0xbf, 0xbd]));
+
+    // Newlines and other control characters are escaped too.
+    let mut raw_nl = base.clone();
+    raw_nl.extend_from_slice(b"/miss_x\ny");
+    let arg = OsStr::from_bytes(&raw_nl);
+    let o = run_find_raw(&[arg]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        contains_bytes(&o.stderr, b"miss_x\\ny': "),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // -delete failures quote the non-UTF-8 file name the same way and omit
+    // Rust's "(os error N)" suffix.
+    let mut raw_dir = base.clone();
+    raw_dir.extend_from_slice(b"/d_\xfe");
+    let raw_dir = OsString::from_vec(raw_dir);
+    fs::create_dir(&raw_dir).unwrap();
+    fs::write(std::path::Path::new(&raw_dir).join("child"), "x").unwrap();
+    let o = run_find_raw(&[
+        raw_dir.as_os_str(),
+        OsStr::new("-maxdepth"),
+        OsStr::new("0"),
+        OsStr::new("-delete"),
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        contains_bytes(&o.stderr, b"cannot delete '"),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        contains_bytes(&o.stderr, b"d_\\376': "),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        contains_bytes(&o.stderr, b"Directory not empty"),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let err_text = String::from_utf8_lossy(&o.stderr);
+    assert!(!err_text.contains("os error"), "stderr={err_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn xargs_signal_and_255_abort_remaining_batches() {
+    let script_sig = r#"if [ "$1" = a ]; then kill -TERM $$; fi; echo "ran:$1""#;
+    let o = run_xargs(&s(&["-n1", "sh", "-c", script_sig, "_"]), b"a\nb\n");
+    assert_eq!(o.status.code(), Some(125));
+    assert!(o.stdout.is_empty(), "stdout={:?}", o.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "xargs: sh: terminated by signal 15\n"
+    );
+
+    let script_kill = r#"if [ "$1" = a ]; then kill -KILL $$; fi; echo "ran:$1""#;
+    let o = run_xargs(&s(&["-n1", "sh", "-c", script_kill, "_"]), b"a\nb\n");
+    assert_eq!(o.status.code(), Some(125));
+    assert!(o.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "xargs: sh: terminated by signal 9\n"
+    );
+
+    // Exit status 255 aborts immediately with status 124 and skips later batches.
+    let script_255 = r#"if [ "$1" = a ]; then exit 255; fi; echo "ran:$1""#;
+    let o = run_xargs(&s(&["-n1", "sh", "-c", script_255, "_"]), b"a\nb\n");
+    assert_eq!(o.status.code(), Some(124));
+    assert!(o.stdout.is_empty(), "stdout={:?}", o.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "xargs: sh: exited with status 255; aborting\n"
+    );
+
+    // Any other non-zero child exit (1..254) maps to 123, and remaining
+    // batches still run.
+    let script_fail = r#"echo "ran:$1"; exit 4"#;
+    let o = run_xargs(&s(&["-n1", "sh", "-c", script_fail, "_"]), b"a\nb\n");
+    assert_eq!(o.status.code(), Some(123));
+    assert_eq!(out_lines(&o), vec!["ran:a", "ran:b"]);
+    assert!(o.stderr.is_empty(), "stderr={:?}", o.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn xargs_spawn_failures_script_fallback_and_non_exec() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TempTree::new("xargsspawn");
+
+    // A plain script without a shebang is run via /bin/sh (ENOEXEC fallback).
+    let plain = t.path("plain_exec");
+    fs::write(&plain, "echo xargs-fallback-ok\n").unwrap();
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
+    let plain_s = plain.to_string_lossy().into_owned();
+    let o = run_xargs(&s(&[&plain_s]), b"a\n");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "xargs-fallback-ok\n");
+    assert!(o.stderr.is_empty());
+
+    // Bad interpreter: exec fails with ENOENT and xargs exits 127.
+    let badshebang = t.path("badshebang.sh");
+    fs::write(&badshebang, "#!/no/such/interpreter-rf\n").unwrap();
+    fs::set_permissions(&badshebang, fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_s = badshebang.to_string_lossy().into_owned();
+    let o = run_xargs(&s(&[&bad_s]), b"a\n");
+    assert_eq!(o.status.code(), Some(127));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("badshebang.sh: "), "stderr={err}");
+    assert!(err.contains("No such file"), "stderr={err}");
+    assert!(!err.contains("os error"), "stderr={err}");
+
+    // Non-executable command: spawn fails with EACCES and xargs exits 126.
+    let noexec = t.path("noexec.sh");
+    fs::write(&noexec, "#!/bin/sh\necho nope\n").unwrap();
+    fs::set_permissions(&noexec, fs::Permissions::from_mode(0o644)).unwrap();
+    let noexec_s = noexec.to_string_lossy().into_owned();
+    let o = run_xargs(&s(&[&noexec_s]), b"a\n");
+    assert_eq!(o.status.code(), Some(126));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("noexec.sh: "), "stderr={err}");
+    assert!(err.contains("Permission denied"), "stderr={err}");
+    assert!(!err.contains("os error"), "stderr={err}");
+
+    // A directory cannot be executed either.
+    let dir = t.path("cmd_dir");
+    fs::create_dir(&dir).unwrap();
+    let dir_s = dir.to_string_lossy().into_owned();
+    let o = run_xargs(&s(&[&dir_s]), b"a\n");
+    assert_eq!(o.status.code(), Some(126));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("cmd_dir: "), "stderr={err}");
+    assert!(!err.contains("os error"), "stderr={err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn xargs_read_error_raw_delimiters_and_raw_diagnostics() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let t = TempTree::new("xargsraw");
+
+    // Reading input from a directory fails at getc; GNU treats the error as
+    // EOF, so the default command still runs once with no arguments.
+    let o = run_xargs(&s(&["-a", &t.root_s(), "echo"]), b"");
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(o.stdout, b"\n");
+    assert!(o.stderr.is_empty());
+
+    // A raw single-byte delimiter above 0x7f is accepted and splits input
+    // correctly (GNU's x86_64 build has a signed-char bug here, but its
+    // diagnostic/acceptance behavior is still byte-based).
+    let sep = OsString::from_vec(vec![0xff]);
+    let o = run_xargs_raw(
+        &[
+            OsStr::new("-d"),
+            sep.as_os_str(),
+            OsStr::new("-n1"),
+            OsStr::new("printf"),
+            OsStr::new("<%s>\n"),
+        ],
+        b"a\xffb\xff",
+    );
+    assert!(o.status.success(), "stderr={:?}", o.stderr);
+    assert_eq!(o.stdout, b"<a>\n<b>\n");
+    assert!(o.stderr.is_empty());
+
+    // Invalid multi-byte delimiter diagnostics preserve the raw bytes rather
+    // than turning them into U+FFFD.
+    let bad_delim = OsString::from_vec(b"a\xff".to_vec());
+    let o = run_xargs_raw(
+        &[
+            OsStr::new("-d"),
+            bad_delim.as_os_str(),
+            OsStr::new("-n1"),
+            OsStr::new("echo"),
+        ],
+        b"x\n",
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        contains_bytes(&o.stderr, b"Invalid input delimiter specification a\xff:"),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!contains_bytes(&o.stderr, &[0xef, 0xbf, 0xbd]));
+
+    // A non-UTF-8 long option name is echoed raw in the diagnostic.
+    let bad_opt = OsString::from_vec(b"--zz\xff".to_vec());
+    let o = run_xargs_raw(&[bad_opt.as_os_str(), OsStr::new("echo")], b"");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        contains_bytes(&o.stderr, b"unrecognized option '--zz\xff'"),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!contains_bytes(&o.stderr, &[0xef, 0xbf, 0xbd]));
+
+    // A missing non-UTF-8 command name keeps its raw bytes in the spawn
+    // diagnostic and maps to exit status 127.
+    let mut raw_cmd = t.root_s().into_bytes();
+    raw_cmd.extend_from_slice(b"/no_\xffcmd");
+    let raw_cmd = OsString::from_vec(raw_cmd);
+    let o = run_xargs_raw(&[raw_cmd.as_os_str()], b"a\n");
+    assert_eq!(o.status.code(), Some(127));
+    let mut want = b"xargs: ".to_vec();
+    want.extend_from_slice(raw_cmd.as_bytes());
+    want.extend_from_slice(b": ");
+    assert!(
+        contains_bytes(&o.stderr, &want),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!contains_bytes(&o.stderr, &[0xef, 0xbf, 0xbd]));
+
+    // -a cannot open a missing raw-byte path: GNU-style quoted diagnostic.
+    let mut raw_input = t.root_s().into_bytes();
+    raw_input.extend_from_slice(b"/missing_\xff");
+    let raw_input = OsString::from_vec(raw_input);
+    let o = run_xargs_raw(
+        &[OsStr::new("-a"), raw_input.as_os_str(), OsStr::new("echo")],
+        b"",
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        contains_bytes(&o.stderr, b"Cannot open input file '"),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        contains_bytes(&o.stderr, b"missing_\\377': "),
+        "stderr={:?}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!contains_bytes(&o.stderr, &[0xef, 0xbf, 0xbd]));
 }
