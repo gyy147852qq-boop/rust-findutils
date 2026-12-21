@@ -4546,6 +4546,8 @@ mod tests {
         assert_eq!(ymdhms(&parts("24-06-01")), (2024, 6, 1, 0, 0, 0));
         assert_eq!(ymdhms(&parts("2 Jun 24")), (2024, 6, 2, 0, 0, 0));
         assert_eq!(ymdhms(&parts("02-Jun-69")), (1969, 6, 2, 0, 0, 0));
+        // Windows SystemTime cannot represent years before 1601.
+        #[cfg(unix)]
         assert_eq!(ymdhms(&parts("2 Jan 202")), (202, 1, 2, 0, 0, 0));
         for spec in [
             "Jan 2 2020",
