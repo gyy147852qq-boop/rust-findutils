@@ -659,7 +659,11 @@ impl ParserState {
             "-print0" => Leaf::Print { nul: true },
             "-ls" => Leaf::Ls,
             "-delete" => Leaf::Delete,
-            "-printf" => Leaf::Printf(self.take_arg_raw(&tok)?),
+            "-printf" => {
+                let format = self.take_arg_raw(&tok)?;
+                validate_printf_format(&format)?;
+                Leaf::Printf(format)
+            }
             "-fprint" => Leaf::Fprint {
                 file: self.take_arg_raw(&tok)?,
                 nul: false,
@@ -671,6 +675,7 @@ impl ParserState {
             "-fprintf" => {
                 let file = self.take_arg_raw(&tok)?;
                 let format = self.take_arg_raw(&tok)?;
+                validate_printf_format(&format)?;
                 Leaf::Fprintf { file, format }
             }
             "-prune" => Leaf::Prune,
@@ -3494,6 +3499,99 @@ fn push_preformatted_num(out: &mut Vec<u8>, digits: &str, spec: &FmtSpec) {
     }
 }
 
+fn warn_printf(msg: &[u8]) {
+    let stderr = io::stderr();
+    let mut h = stderr.lock();
+    let _ = h.write_all(b"find: warning: ");
+    let _ = h.write_all(msg);
+    let _ = h.write_all(b"\n");
+}
+
+/// Validate a `-printf`/`-fprintf` format string once at parse time, matching
+/// GNU findutils' warnings and fatal errors. Unrecognized escapes/directives
+/// are still rendered literally by `format_entry`.
+fn validate_printf_format(fmt: &[u8]) -> Result<(), String> {
+    let mut i = 0;
+    while i < fmt.len() {
+        let c = fmt[i];
+        if c == b'\\' {
+            i += 1;
+            if i >= fmt.len() {
+                warn_printf(b"escape `\\' followed by nothing at all");
+                break;
+            }
+            match fmt[i] {
+                b'n' | b't' | b'r' | b'a' | b'b' | b'f' | b'v' | b'\\' | b'c' => i += 1,
+                b'0'..=b'7' => {
+                    let mut count = 1;
+                    i += 1;
+                    while count < 3 && i < fmt.len() && (b'0'..=b'7').contains(&fmt[i]) {
+                        i += 1;
+                        count += 1;
+                    }
+                }
+                other => {
+                    let mut msg = b"unrecognized escape `\\".to_vec();
+                    msg.push(other);
+                    msg.push(b'\'');
+                    warn_printf(&msg);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            return Err("error: % at end of format string".to_string());
+        }
+        while let Some(b'-' | b'+' | b' ' | b'#' | b'0') = fmt.get(i) {
+            i += 1;
+        }
+        while matches!(fmt.get(i).copied(), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+        if fmt.get(i) == Some(&b'.') {
+            i += 1;
+            while matches!(fmt.get(i).copied(), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        if i >= fmt.len() {
+            return Err("error: the format directive `%\0' is reserved for future use".to_string());
+        }
+        let d = fmt[i];
+        match d {
+            b'%' => i += 1,
+            b'T' | b'A' | b'C' | b'B' => {
+                if i + 1 >= fmt.len() {
+                    let mut msg = b"format directive `%".to_vec();
+                    msg.push(d);
+                    msg.extend_from_slice(b"' should be followed by another character");
+                    warn_printf(&msg);
+                    i += 1;
+                } else {
+                    i += 2;
+                }
+            }
+            b'p' | b'f' | b'h' | b'P' | b's' | b'm' | b'M' | b'y' | b'Y' | b'l' | b'd' | b'i'
+            | b'n' | b'b' | b'k' | b'u' | b'g' | b'U' | b'G' | b'D' | b'F' | b'H' | b'S' | b'a'
+            | b'c' | b't' => i += 1,
+            other => {
+                let mut msg = b"unrecognized format directive `%".to_vec();
+                msg.push(other);
+                msg.push(b'\'');
+                warn_printf(&msg);
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn format_entry(fmt: &[u8], ctx: &Ctx, cur: &Current) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
@@ -3540,8 +3638,10 @@ fn format_entry(fmt: &[u8], ctx: &Ctx, cur: &Current) -> Vec<u8> {
             i += 1;
             continue;
         }
+        let pct_start = i;
         i += 1;
         if i >= fmt.len() {
+            out.extend_from_slice(&fmt[pct_start..i]);
             break;
         }
         // Parse flags, field width and precision: %[flags][width][.precision]d
@@ -3597,12 +3697,21 @@ fn format_entry(fmt: &[u8], ctx: &Ctx, cur: &Current) -> Vec<u8> {
             spec.prec = Some(prec_digits.parse().unwrap_or(0));
         }
         if i >= fmt.len() {
+            out.extend_from_slice(&fmt[pct_start..i]);
             break;
         }
+        let had_mods = i > pct_start + 1;
         let d = fmt[i] as char;
         let meta = cur.meta(&ctx.cfg);
         match d {
-            '%' => out.push(b'%'),
+            '%' => {
+                if had_mods {
+                    // GNU keeps the modifier prefix and drops the trailing `%`.
+                    out.extend_from_slice(&fmt[pct_start..i]);
+                } else {
+                    out.push(b'%');
+                }
+            }
             'p' => push_string_field(&mut out, &cur.raw, &spec),
             'f' => push_string_field(&mut out, raw_file_name(&cur.raw), &spec),
             'h' => push_string_field(&mut out, raw_parent(&cur.raw), &spec),
@@ -3735,9 +3844,9 @@ fn format_entry(fmt: &[u8], ctx: &Ctx, cur: &Current) -> Vec<u8> {
             'T' | 'A' | 'C' | 'B' => {
                 i += 1;
                 if i >= fmt.len() {
+                    out.extend_from_slice(&fmt[pct_start..i]);
                     break;
                 }
-                let direct_byte = d as u8;
                 let sub_byte = fmt[i];
                 let field = match d {
                     'T' => TimeField::Modify,
@@ -3847,17 +3956,12 @@ fn format_entry(fmt: &[u8], ctx: &Ctx, cur: &Current) -> Vec<u8> {
                 };
                 match val {
                     Some(v) => push_string_field(&mut out, v.as_bytes(), &spec),
-                    None => {
-                        out.push(b'%');
-                        out.push(direct_byte);
-                        out.push(sub_byte);
-                    }
+                    None => push_string_field(&mut out, &[b'%', sub_byte], &spec),
                 }
             }
             other => {
-                out.push(b'%');
                 let _ = other;
-                out.push(fmt[i]);
+                out.extend_from_slice(&fmt[pct_start..=i]);
             }
         }
         i += 1;

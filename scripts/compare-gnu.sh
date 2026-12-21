@@ -103,6 +103,25 @@ compare() {
   fi
 }
 
+# Like compare(), but also requires identical stderr and unsorted stdout
+# (for diagnostics emitted in a fixed order).
+compare_find_full() {
+  local desc="$1"; shift
+  "$GNU_FIND" "$@" >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; local g=$?
+  "$RF_FIND" "$@" >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; local r=$?
+  if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
+     && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
+     && [ "$g" = "$r" ]; then
+    PASS=$((PASS+1))
+    echo "PASS: $desc"
+  else
+    FAIL=$((FAIL+1))
+    echo "FAIL: $desc (gnu exit=$g, rust exit=$r)"
+    diff -u "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" | head -20
+    diff -u "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" | head -20
+  fi
+}
+
 T="$TMP/tree"
 # Non-UTF-8 file name fixture (Linux only; Git-Bash/MSYS remaps raw bytes).
 if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
@@ -179,6 +198,15 @@ compare "prune target"                   "$T" -name target -prune -o -type f -pr
 compare "not + and"                       "$T" -type f ! -name '*.log' -a -name '*.txt'
 compare "or + grouping"                  "$T" \( -name '*.txt' -o -name '*.log' \) -type f
 compare "comma operator"                 "$T" -name a.txt -printf '%f,' -o -name b.log -printf '%f,'
+compare_find_full "printf unknown escapes"        "$T" -maxdepth 0 -printf "A\\xB\\8\\"
+compare_find_full "printf unknown directive"       "$T" -maxdepth 0 -printf "A%5.2qB"
+compare_find_full "printf percent with modifiers"  "$T" -maxdepth 0 -printf "A%5%B"
+compare_find_full "printf time sub unknown"        "$T" -maxdepth 0 -printf "A%10TqB"
+compare_find_full "printf time sub missing"        "$T" -maxdepth 0 -printf "A%10T"
+compare_find_full "printf trailing percent"        "$T" -maxdepth 0 -printf "A%"
+compare_find_full "printf trailing modifier"       "$T" -maxdepth 0 -printf "A%10"
+compare_find_full "printf warnings across branches" "$T" -maxdepth 0 -printf "A%q" -o -printf "B\\x"
+compare_find_full "printf time sub percent"        "$T" -maxdepth 0 -printf "%T%%"
 compare "size 0c"                         "$T" -type f -size 0c
 compare "size +5c"                        "$T" -type f -size +5c
 compare "size -5c"                        "$T" -type f -size -5c

@@ -1082,6 +1082,93 @@ fn find_execdir_unix() {
 }
 
 #[test]
+fn find_printf_format_diagnostics_match_gnu() {
+    let t = TempTree::new("printf-diag");
+    t.file("a.txt", "x");
+    t.file("b.txt", "y");
+
+    // Warnings are emitted once per format string in parse order, while the
+    // escapes/directives themselves are still printed literally.
+    let o = run_find(&[&t.root_s(), "-name", "*.txt", "-printf", "A\\xB\\8\\"]);
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"A\\xB\\8\\A\\xB\\8\\");
+    assert_eq!(
+        o.stderr,
+        b"find: warning: unrecognized escape `\\x'\n\
+          find: warning: unrecognized escape `\\8'\n\
+          find: warning: escape `\\' followed by nothing at all\n"
+    );
+
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-printf", "A%5.2qB"]);
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"A%5.2qB");
+    assert_eq!(
+        o.stderr,
+        b"find: warning: unrecognized format directive `%q'\n"
+    );
+
+    let o = run_find(&[
+        &t.root_s(),
+        "-name",
+        "a.txt",
+        "-printf",
+        "A%5%B|%10TqC|%10T",
+    ]);
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"A%5B|        %qC|%10T");
+    assert_eq!(
+        o.stderr,
+        b"find: warning: format directive `%T' should be followed by another character\n"
+    );
+
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-printf", "A%"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    assert_eq!(o.stderr, b"find: error: % at end of format string\n");
+
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-printf", "%T%%"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    assert_eq!(o.stderr, b"find: error: % at end of format string\n");
+
+    let o = run_find(&[&t.root_s(), "-name", "a.txt", "-printf", "A%10"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    assert_eq!(
+        o.stderr,
+        b"find: error: the format directive `%\x00' is reserved for future use\n"
+    );
+
+    // Parse-time warnings apply to -fprintf and to branches that never run.
+    let out_s = t.s("never.out");
+    let o = run_find(&[&t.root_s(), "-name", "nomatch", "-fprintf", &out_s, "B%q"]);
+    assert!(o.status.success());
+    assert!(o.stdout.is_empty());
+    assert_eq!(
+        o.stderr,
+        b"find: warning: unrecognized format directive `%q'\n"
+    );
+
+    let o = run_find(&[
+        &t.root_s(),
+        "-maxdepth",
+        "0",
+        "-printf",
+        "Z%q",
+        "-o",
+        "-printf",
+        "Q\\x",
+    ]);
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"Z%q");
+    assert_eq!(
+        o.stderr,
+        b"find: warning: unrecognized format directive `%q'\n\
+          find: warning: unrecognized escape `\\x'\n"
+    );
+}
+
+#[test]
 fn find_printf_width_and_precision() {
     let t = TempTree::new("printf-wp");
     t.file("abcdef.txt", "hi");
