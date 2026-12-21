@@ -359,6 +359,43 @@ fn next_raw_arg(args: &[Arg], i: &mut usize, name: &str) -> Result<Vec<u8>, Stri
         .ok_or_else(|| format!("option `{name}' requires an argument"))
 }
 
+const LONG_OPTIONS: &[&str] = &[
+    "--null",
+    "--arg-file",
+    "--delimiter",
+    "--eof",
+    "--replace",
+    "--max-lines",
+    "--max-args",
+    "--open-tty",
+    "--max-procs",
+    "--interactive",
+    "--process-slot-var",
+    "--no-run-if-empty",
+    "--max-chars",
+    "--show-limits",
+    "--verbose",
+    "--exit",
+    "--help",
+    "--version",
+];
+
+/// Resolve an exact long option or an unambiguous GNU `getopt_long` prefix.
+fn resolve_long_option(name: &str) -> Result<&'static str, String> {
+    if let Some(exact) = LONG_OPTIONS.iter().find(|&&opt| opt == name) {
+        return Ok(exact);
+    }
+    let mut matches = LONG_OPTIONS
+        .iter()
+        .copied()
+        .filter(|opt| opt.starts_with(name));
+    match (matches.next(), matches.next()) {
+        (Some(opt), None) => Ok(opt),
+        (Some(_), Some(_)) => Err(format!("option `{name}' is ambiguous")),
+        _ => Err(format!("unrecognized option `{name}'")),
+    }
+}
+
 fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
     let mut o = XargsOptions::default();
     let mut cmd: Vec<Arg> = Vec::new();
@@ -425,7 +462,17 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
                         set_replace(&mut o, lossy_bytes(&v));
                         break;
                     }
-                    b'a' | b'd' | b'E' | b'I' | b'l' | b'L' | b'n' | b'P' | b's' => {
+                    b'l' => {
+                        let v = if rest.is_empty() {
+                            "1".to_string()
+                        } else {
+                            lossy_bytes(rest)
+                        };
+                        let n = parse_usize("-l", &v)?;
+                        set_max_lines(&mut o, n)?;
+                        break;
+                    }
+                    b'a' | b'd' | b'E' | b'I' | b'L' | b'n' | b'P' | b's' => {
                         let owned = if rest.is_empty() {
                             next_raw_arg(args, &mut i, &format!("-{}", c as char))?
                         } else {
@@ -453,10 +500,6 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
                             b'I' => {
                                 raw_replace = Some(Arg::from_bytes(owned));
                                 set_replace(&mut o, v);
-                            }
-                            b'l' => {
-                                let n = parse_usize("-l", &v)?;
-                                set_max_lines(&mut o, n)?;
                             }
                             b'L' => {
                                 let n = parse_usize("-L", &v)?;
@@ -501,6 +544,11 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
             Ok(s) => s,
             Err(_) => return Err(format!("unrecognized option `{lossy}'")),
         };
+        let name = if name.starts_with("--") {
+            resolve_long_option(name)?
+        } else {
+            name
+        };
         let raw_value =
             |attached: Option<&[u8]>, i: &mut usize, name: &str| -> Result<Vec<u8>, String> {
                 match attached {
@@ -532,8 +580,20 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
                 o.delimiter = Some(parse_delim(name, &v)?);
                 o.null = o.delimiter == Some(0);
             }
-            "-E" | "--eof" => {
+            "-E" => {
                 let v = raw_value(attached, &mut i, name)?;
+                if v.is_empty() {
+                    o.eof_str = None;
+                    raw_eof = None;
+                } else {
+                    o.eof_str = Some(lossy_bytes(&v));
+                    raw_eof = Some(Arg::from_bytes(v));
+                }
+            }
+            "--eof" => {
+                // GNU `--eof[=END]`: the optional argument is only recognized
+                // after `=`; bare `--eof` clears the logical EOF string.
+                let v = attached.map(|v| v.to_vec()).unwrap_or_default();
                 if v.is_empty() {
                     o.eof_str = None;
                     raw_eof = None;
@@ -589,8 +649,18 @@ fn parse_cli_raw(args: &[Arg]) -> Result<Cli, String> {
                 }
                 o.max_chars = n;
             }
-            "-I" | "--replace" => {
+            "-I" => {
                 let v = raw_value(attached, &mut i, name)?;
+                raw_replace = Some(Arg::from_bytes(v.clone()));
+                set_replace(&mut o, lossy_bytes(&v));
+            }
+            "--replace" => {
+                // GNU `--replace[=R]`: only `--replace=R` sets R; bare
+                // `--replace` uses `{}` and leaves the next argv as COMMAND.
+                let v = match attached {
+                    Some(v) => v.to_vec(),
+                    None => b"{}".to_vec(),
+                };
                 raw_replace = Some(Arg::from_bytes(v.clone()));
                 set_replace(&mut o, lossy_bytes(&v));
             }
@@ -1748,6 +1818,44 @@ mod tests {
         let (o, _) = parse_args(&args).unwrap();
         assert!(o.open_tty && o.no_run_if_empty);
         assert_eq!(o.max_args, Some(2));
+    }
+
+    #[test]
+    fn optional_long_args_and_trailing_l_in_cluster() {
+        let parse = |v: &[&str]| {
+            let a: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            parse_args(&a).unwrap()
+        };
+        // Bare --replace uses the default `{}` and leaves COMMAND intact.
+        let (o, cmd) = parse(&["--replace", "printf", "[%s]", "{}"]);
+        assert_eq!(o.replace_str.as_deref(), Some("{}"));
+        assert_eq!(cmd, vec!["printf", "[%s]", "{}"]);
+        let (o, _) = parse(&["--replace=R", "echo", "R"]);
+        assert_eq!(o.replace_str.as_deref(), Some("R"));
+        // Bare --eof clears the EOF string instead of consuming COMMAND.
+        let (o, cmd) = parse(&["--eof", "printf", "[%s]"]);
+        assert_eq!(o.eof_str, None);
+        assert_eq!(cmd, vec!["printf", "[%s]"]);
+        let (o, _) = parse(&["--eof=STOP", "echo"]);
+        assert_eq!(o.eof_str.as_deref(), Some("STOP"));
+        let (o, _) = parse(&["-E", "STOP", "echo"]);
+        assert_eq!(o.eof_str.as_deref(), Some("STOP"));
+        // A trailing `l` in a short-option cluster defaults to one line.
+        let (o, cmd) = parse(&["-rl", "echo"]);
+        assert!(o.no_run_if_empty);
+        assert_eq!(o.max_lines, Some(1));
+        assert_eq!(cmd, vec!["echo"]);
+        let (o, _) = parse(&["-rl3", "echo"]);
+        assert_eq!(o.max_lines, Some(3));
+        // GNU getopt_long accepts unambiguous long-option prefixes.
+        let (o, _) = parse(&["--max-a=2", "echo"]);
+        assert_eq!(o.max_args, Some(2));
+        let (o, _) = parse(&["--verb", "echo"]);
+        assert!(o.verbose);
+        let (o, _) = parse(&["--repl=R", "echo", "R"]);
+        assert_eq!(o.replace_str.as_deref(), Some("R"));
+        let args: Vec<String> = ["--max=2", "echo"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_args(&args).is_err());
     }
 
     #[test]

@@ -427,6 +427,15 @@ compare_xargs "-P 0"                "1\n2\n3\n" -P 0 -n 1 echo
 compare_xargs "cluster -0rt"         "a\0b\0" -0rt echo
 compare_xargs "cluster -rn2"         "a b c d e\n" -rn2 echo
 compare_xargs "cluster -rn 2"        "a b c d e\n" -rn 2 echo
+compare_xargs "cluster -rl default"  "a b\nc d\n" -rl echo
+compare_xargs "cluster -rl3"         "a\nb\nc\nd\ne\n" -rl3 echo
+compare_xargs "long --replace optional arg" "one\ntwo words\n" --replace printf '[%s]\n' {}
+compare_xargs "long --replace=R"     "one\ntwo words\n" --replace=R printf '[%s]\n' pre-R
+compare_xargs "long --eof optional arg" "a\nSTOP\nb\n" --eof echo MARK
+compare_xargs "long --eof=STOP"      "a\nSTOP\nb\n" --eof=STOP echo MARK
+compare_xargs "abbrev --max-a=2"     "a b c\n" --max-a=2 echo
+compare_xargs "abbrev --repl"        "one\ntwo words\n" --repl printf '[%s]\n' pre-{}-post
+compare_xargs "abbrev --verb"        "a b c\n" --verb echo
 compare_xargs "conflict -I then -n"  "a b\n" -I{} -n 2 echo {}
 compare_xargs "conflict -n then -I"  "a b\n" -n 2 -I{} echo {}
 compare_xargs "conflict -L then -I"  "a b\n" -L 1 -I{} echo {}

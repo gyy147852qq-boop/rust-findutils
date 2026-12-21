@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion; find also keeps raw bytes for starting points, the `-files0-from` file path/entries, `-exec*` command/arguments, `-fprint*` destination file names, `-newer*`/`-samefile` reference paths, `-name`/`-iname`/`-path`/`-ipath`/`-wholename`/`-iwholename`/`-lname`/`-ilname` patterns and path/target bytes (byte-wise matching with ASCII case folding when non-UTF-8), and `-printf`/`-fprintf` format strings and octal escapes; xargs carries both input items and its own command-line arguments (`-a FILE`, `-I`, `-E`, `--process-slot-var`, COMMAND and INITIAL-ARGS) as raw bytes on Unix (default/quote tokenization, `-0`, `-d`, `-I`, `-E`, child argv, `-t` trace and `-s` accounting)
-- 44–45 unit tests + 37–58 end-to-end CLI tests + a differential test script against GNU findutils (252 on GNU 4.8; up to 260 with birth time and `-files0-from` support)
+- 45–46 unit tests + 38–59 end-to-end CLI tests + a differential test script against GNU findutils (261 on GNU 4.8; up to 269 with birth time and `-files0-from` support)
 
 ## Prebuilt binaries
 
@@ -119,7 +119,7 @@ xargs [OPTION]... COMMAND [INITIAL-ARGS]...
 | `-0`, `--null` | Items are separated by NUL bytes, quotes/backslashes are literal |
 | `-a FILE`, `--arg-file=FILE` | Read items from `FILE` instead of stdin (`-` means stdin) |
 | `-d DELIM`, `--delimiter=DELIM` | Single-character (or `\xHH` / `\n` / `\t` / `\0`) item delimiter |
-| `-E END` / `-e[END]` | Logical end-of-file string; matching item and everything after it is ignored (including later malformed input); ignored with a warning when `-0`/`-d` is used |
+| `-E END` / `-e[END]` / `--eof[=END]` | Logical end-of-file string; matching item and everything after it is ignored (including later malformed input); ignored with a warning when `-0`/`-d` is used |
 | `-I R`, `--replace[=R]` / `-i[R]` | Replace occurrences of `R` (default `{}`) in initial args; one physical input line per command, preserving internal/trailing whitespace and stripping leading whitespace and quote delimiters; no command is run when there is no non-blank input line |
 | `-L N`, `--max-lines=N` / `-l[N]` | Use at most `N` logical input lines per command (a physical line ending in space/tab continues onto the next line); implies `-x` |
 | `-n N`, `--max-args=N` | Use at most `N` arguments per command |
@@ -134,7 +134,7 @@ xargs [OPTION]... COMMAND [INITIAL-ARGS]...
 | `--show-limits` | Print environment size, POSIX `ARG_MAX` bounds, buffer size and maximum parallelism to stderr, then continue running normally |
 | `--help`, `--version` | Informational output |
 
-Default command is `echo`. Input tokenization follows GNU xargs: whitespace-separated, with single/double quotes and backslash escapes (backslashes inside quotes are literal; a trailing backslash at EOF is dropped; an escaped newline is kept inside the argument; CR is an ordinary character). NUL bytes in default/replace mode trigger a one-time warning and truncate the affected item; `-d` truncates items at embedded NULs silently. An unmatched quote is an error after already-completed arguments have been executed. Short options may be clustered (`-0rt`, `-rn2`, `-I{}`). `-I`/`-i`, `-n` and `-L` are mutually exclusive: the last one given wins and a warning is printed to stderr; both `-I` and `-L` imply `-x` (oversized argument lines are an error). `-s` is checked against the environment-adjusted `ARG_MAX` limit: values above the POSIX maximum are clamped with a warning (`value ... for -s option should be <= ...`) and execution continues; `-t`/`-p` echo commands using GNU's shell-escape quoting (single/double quotes, `$'...'` escapes for control characters and invalid UTF-8 bytes, and `?`-prompts for `-p`). On Unix, input items and xargs's own argv are carried as raw bytes end-to-end (including `-a FILE`, the `-I` replacement pattern, `-E` matching, `--process-slot-var`, COMMAND/INITIAL-ARGS, `-0`/`-d`, child argv, trace quoting and `-s` accounting), so non-UTF-8 file names from `find -print0` and non-UTF-8 CLI arguments survive; on Windows child argv is Unicode and non-UTF-8 input bytes are converted lossily. If environment variables alone exhaust `ARG_MAX`, xargs reports `environment is too large for exec` and exits 1.
+Default command is `echo`. Input tokenization follows GNU xargs: whitespace-separated, with single/double quotes and backslash escapes (backslashes inside quotes are literal; a trailing backslash at EOF is dropped; an escaped newline is kept inside the argument; CR is an ordinary character). NUL bytes in default/replace mode trigger a one-time warning and truncate the affected item; `-d` truncates items at embedded NULs silently. An unmatched quote is an error after already-completed arguments have been executed. Short options may be clustered (`-0rt`, `-rn2`, `-I{}`). GNU `getopt_long` unambiguous long-option abbreviations are accepted (for example `--max-a=2`, `--verb`, `--repl`); ambiguous prefixes are rejected. Optional arguments for `--eof[=END]`, `--replace[=R]` and `-l[N]` are only taken when attached (`--eof=END`, `--replace=R`, `-l3`): bare `--eof`/`--replace`/`-l` leave the next argv as COMMAND and use their defaults (no EOF string, `{}`, one line), and a trailing `l` in a short-option cluster such as `-rl` also defaults to one line. `-I`/`-i`, `-n` and `-L` are mutually exclusive: the last one given wins and a warning is printed to stderr; both `-I` and `-L` imply `-x` (oversized argument lines are an error). `-s` is checked against the environment-adjusted `ARG_MAX` limit: values above the POSIX maximum are clamped with a warning (`value ... for -s option should be <= ...`) and execution continues; `-t`/`-p` echo commands using GNU's shell-escape quoting (single/double quotes, `$'...'` escapes for control characters and invalid UTF-8 bytes, and `?`-prompts for `-p`). On Unix, input items and xargs's own argv are carried as raw bytes end-to-end (including `-a FILE`, the `-I` replacement pattern, `-E` matching, `--process-slot-var`, COMMAND/INITIAL-ARGS, `-0`/`-d`, child argv, trace quoting and `-s` accounting), so non-UTF-8 file names from `find -print0` and non-UTF-8 CLI arguments survive; on Windows child argv is Unicode and non-UTF-8 input bytes are converted lossily. If environment variables alone exhaust `ARG_MAX`, xargs reports `environment is too large for exec` and exits 1.
 
 ### Exit status
 
@@ -170,8 +170,8 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 44–45 unit tests + CLI tests: 37 on Windows, 51 on macOS, 58 on Linux
-bash scripts/compare-gnu.sh   # differential test against GNU findutils (252 on GNU 4.8; 259 with birth time, 260 also with -files0-from)
+cargo test              # 45–46 unit tests + CLI tests: 38 on Windows, 52 on macOS, 59 on Linux
+bash scripts/compare-gnu.sh   # differential test against GNU findutils (261 on GNU 4.8; 268 with birth time, 269 also with -files0-from)
 cargo test --target x86_64-unknown-linux-musl   # static-musl build is also exercised in CI
 ```
 

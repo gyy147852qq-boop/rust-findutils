@@ -645,6 +645,81 @@ fn xargs_max_lines_batching() {
 }
 
 #[test]
+fn xargs_optional_long_args_and_abbreviations() {
+    // Bare --replace defaults to {} and must not eat the command argument.
+    let mut args = s(&["--replace"]);
+    args.extend(echo_cmd());
+    args.push("pre-{}-post".into());
+    let o = run_xargs(&args, b"one\ntwo words\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["pre-one-post", "pre-two words-post"]);
+
+    // --replace=R sets the replacement string.
+    let mut args = s(&["--replace=R"]);
+    args.extend(echo_cmd());
+    args.push("pre-R-post".into());
+    let o = run_xargs(&args, b"one\ntwo words\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["pre-one-post", "pre-two words-post"]);
+
+    // Bare --eof leaves the next argument as COMMAND and disables the EOF token.
+    let mut args = s(&["--eof"]);
+    args.extend(echo_cmd());
+    args.push("MARK".into());
+    let o = run_xargs(&args, b"a\nSTOP\nb\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["MARK a STOP b"]);
+
+    // --eof=STOP keeps the optional value and stops at the sentinel.
+    let mut args = s(&["--eof=STOP"]);
+    args.extend(echo_cmd());
+    args.push("MARK".into());
+    let o = run_xargs(&args, b"a\nSTOP\nb\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["MARK a"]);
+
+    // A trailing -l in a short cluster defaults to one line and leaves the
+    // following argument as COMMAND.
+    let mut args = s(&["-rl"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b\nc d\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["a b", "c d"]);
+
+    // Unambiguous GNU long-option abbreviations.
+    let mut args = s(&["--max-a=2"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b c\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["a b", "c"]);
+
+    let mut args = s(&["--repl"]);
+    args.extend(echo_cmd());
+    args.push("pre-{}-post".into());
+    let o = run_xargs(&args, b"one\n");
+    assert!(o.status.success());
+    assert_eq!(out_lines(&o), vec!["pre-one-post"]);
+
+    // Ambiguous abbreviations are rejected with exit status 1.
+    let mut args = s(&["--max=2"]);
+    args.extend(echo_cmd());
+    let o = run_xargs(&args, b"a b\n");
+    assert_eq!(o.status.code(), Some(1));
+}
+
+#[test]
 fn xargs_replace_mode() {
     let mut args = s(&["-I", "{}"]);
     args.extend(echo_cmd());
