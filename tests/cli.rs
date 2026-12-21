@@ -2235,6 +2235,9 @@ fn xargs_dash_a_stdin_octal_delimiter_and_p0() {
 #[cfg(unix)]
 #[test]
 fn xargs_process_slot_var() {
+    // Overlap the two children so both worker slots are occupied before either
+    // exits; otherwise one worker may finish both jobs sequentially and GNU
+    // semantics allow both to reuse slot 0.
     let args = s(&[
         "-P",
         "2",
@@ -2243,7 +2246,7 @@ fn xargs_process_slot_var() {
         "--process-slot-var=SLOT",
         "sh",
         "-c",
-        "echo \"$SLOT:$1\"",
+        "sleep 0.3; echo \"$SLOT:$1\"",
         "_",
     ]);
     let o = run_xargs(&args, b"a\nb\n");
