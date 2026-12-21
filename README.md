@@ -8,7 +8,7 @@ A dependency-free Rust reimplementation of GNU findutils: **`find`** and **`xarg
 - Zero runtime dependencies (`std` only), single-pass build with `cargo build --release`
 - Cross-platform: Windows and Unix-like systems (Linux / macOS / WSL)
 - Byte-faithful Unix path handling: non-UTF-8 file names are printed, substituted into `-exec ... {}` and passed to child processes without lossy conversion; find also keeps raw bytes for starting points, the `-files0-from` file path/entries, `-exec*` command/arguments, `-fprint*` destination file names, `-newer*`/`-samefile` reference paths, `-name`/`-iname`/`-path`/`-ipath`/`-wholename`/`-iwholename`/`-lname`/`-ilname` patterns and path/target bytes (byte-wise matching with ASCII case folding when non-UTF-8), and `-printf`/`-fprintf` format strings and octal escapes; xargs carries both input items and its own command-line arguments (`-a FILE`, `-I`, `-E`, `--process-slot-var`, COMMAND and INITIAL-ARGS) as raw bytes on Unix (default/quote tokenization, `-0`, `-d`, `-I`, `-E`, child argv, `-t` trace and `-s` accounting)
-- 44–45 unit tests + 36–57 end-to-end CLI tests + a differential test script against GNU findutils (241 on GNU 4.8; up to 249 with birth time and `-files0-from` support)
+- 44–45 unit tests + 37–58 end-to-end CLI tests + a differential test script against GNU findutils (252 on GNU 4.8; up to 260 with birth time and `-files0-from` support)
 
 ## Prebuilt binaries
 
@@ -170,8 +170,8 @@ find ./build -name '*.o' -delete
 ## Testing
 
 ```bash
-cargo test              # 44–45 unit tests + CLI tests: 35 on Windows, 48 on macOS, 55 on Linux
-bash scripts/compare-gnu.sh   # differential test against GNU findutils (230 on GNU 4.8; 236 with birth time, 238 also with -files0-from)
+cargo test              # 44–45 unit tests + CLI tests: 37 on Windows, 51 on macOS, 58 on Linux
+bash scripts/compare-gnu.sh   # differential test against GNU findutils (252 on GNU 4.8; 259 with birth time, 260 also with -files0-from)
 cargo test --target x86_64-unknown-linux-musl   # static-musl build is also exercised in CI
 ```
 
@@ -183,7 +183,7 @@ The differential script builds a fixture tree, runs the same command lines throu
 - `-user NAME` / `-group NAME` and `-nouser` / `-nogroup` read `/etc/passwd` and `/etc/group` directly (no NSS/LDAP/OpenDirectory lookup) in this zero-dependency build, so accounts that exist only in a directory service are not resolved; on non-Unix platforms they never match.
 - `-perm` on Windows approximates mode bits from the read-only flag (files `444`/`666`, directories `777`).
 - `-printf` time directives (`%a %c %t %T* %A* %C* %B*`) always use English C-locale names and formats; GNU findutils 4.9.x formats `%Tx`/`%TX`/`%Tc` with the active locale's `strftime` data instead.
-- `-newerXY` with `Y=t` implements the common GNU `parse_datetime` forms listed above (`YYYY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY`, `YYYYMMDD`, month names, `am`/`pm`, timezone abbreviations/offsets, relative days/units, `next`/`last`, weekdays) rather than the full grammar; not supported: `noon`/`midnight` keywords, explicit date-only numeric offsets (`2020-01-02 +0800`), 2-digit years, locale-specific month/day names, and non-Gregorian calendars. Unparseable dates are an error, as with GNU find.
+- `-newerXY` with `Y=t` implements the common GNU `parse_datetime` forms listed above (`YYYY-MM-DD`, `YY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY`, `MM/DD/YY`, `YYYYMMDD`, month names, `am`/`pm`, timezone abbreviations/offsets, relative units, `next`/`last`, weekdays) rather than the full grammar. Exactly two-digit years use the POSIX 69/68 pivot in numeric and day-month forms; relative months/years apply calendar arithmetic (day overflow normalizes into the next month, local clock preserved), days/weeks/fortnights shift calendar dates, and hours/minutes/seconds add elapsed time, matching GNU's grouping and DST handling. Not supported: `noon`/`midnight` keywords, explicit date-only numeric offsets (`2020-01-02 +0800`), month-leading dates with a two-digit year (GNU reads that as a time), locale-specific month/day names, and non-Gregorian calendars. Unparseable dates are an error, as with GNU find.
 - `-fstype` resolves the filesystem type on Linux via `/proc/self/mountinfo` (by device major:minor); other platforms, and devices not listed there, report `unknown` in `%F`; `-fstype` never matches an undetermined filesystem (even the literal `unknown`), matching GNU find.
 - `-printf` supports the directives listed above; GNU's other floating-point/scientific conversions and `%Z` are not implemented. Width/precision/flags follow C `printf` semantics for integer, string and `%S` directives. Format strings are validated once at parse time with GNU-style diagnostics: unrecognized `\` escapes and `%` directives warn and print literally (preserving modifier prefixes), missing `%T`/`%A`/`%C`/`%B` subcharacters warn and print literally, unknown time subcharacters print `%<sub>` with width/flags applied, and a trailing `%` (or modifiers with no directive) is a fatal error with exit status 1.
 - `-ls` prints a GNU-sized `ls -dils` line with owner/group names and local timestamps (via `localtime_r` on Unix and the Win32 timezone API on Windows); block counts on Unix come from `st_blocks` (`%b` = 512-byte blocks, `%k` = 1K blocks), and fall back to size-rounded-up blocks on non-Unix platforms.

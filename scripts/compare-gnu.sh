@@ -303,6 +303,17 @@ compare "newerXY weekday"                 "$T" -newermt 'Monday' -type f -printf
 compare "newerXY next weekday"            "$T" -newermt 'next Monday' -type f -printf '%f\n'
 compare "newerXY last weekday time"       "$T" -newermt 'last Monday 08:00' -type f -printf '%f\n'
 compare "newerXY invalid calendar"        "$T" -newermt '2020-02-30' -type f -printf '%f\n'
+compare "newerXY two-digit slash year"    "$T" -newermt '01/02/20' -type f -printf '%f\n'
+compare "newerXY two-digit slash 68"      "$T" -newermt '01/02/68' -type f -printf '%f\n'
+compare "newerXY two-digit slash 69"      "$T" -newermt '01/02/69' -type f -printf '%f\n'
+compare "newerXY two-digit hyphen year"   "$T" -newermt '20-01-02' -type f -printf '%f\n'
+compare "newerXY two-digit day month"     "$T" -newermt '2 Jan 20' -type f -printf '%f\n'
+compare "newerXY timezone AST"            "$T" -newermt '2020-01-02 00:00:00 AST' -type f -printf '%f\n'
+compare "newerXY timezone IST"            "$T" -newermt '2020-01-02 00:00:00 IST' -type f -printf '%f\n'
+compare "newerXY timezone NST"            "$T" -newermt '2020-01-02 00:00:00 NST' -type f -printf '%f\n'
+compare "newerXY timezone NZDT"           "$T" -newermt '2020-01-02 00:00:00 NZDT' -type f -printf '%f\n'
+compare "newerXY relative month"          "$T" -newermt '1 month ago' -type f -printf '%f\n'
+compare "newerXY relative fortnight"      "$T" -newermt '2 fortnights ago' -type f -printf '%f\n'
 compare "neweram ref"                     "$T" -neweram "$T/new_b.dat"
 compare "newerct date"                    "$T" -newerct '2020-06-01 00:00:00'
 compare "perm symbolic exact"             "$T" -name a.txt -perm u=rw,g=r,o=r

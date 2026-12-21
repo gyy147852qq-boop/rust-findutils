@@ -2016,6 +2016,149 @@ fn find_newer_xy_and_date_errors() {
     assert_eq!(o.status.code(), Some(1));
 }
 
+#[test]
+fn find_newer_xy_two_digit_years_timezones_and_calendar_units() {
+    let t = TempTree::new("newerdates");
+    t.file("target.bin", "x");
+    t.file("month_old.bin", "x");
+    t.file("month_new.bin", "x");
+    t.file("fort_old.bin", "x");
+    t.file("fort_new.bin", "x");
+    let set_stamp = |name: &str, stamp: &str| {
+        let st = Command::new("touch")
+            .env("TZ", "UTC0")
+            .args(["-t", stamp])
+            .arg(t.path(name))
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    set_stamp("target.bin", "202406011200.00");
+    let set_age = |name: &str, days: u64| {
+        let file = fs::File::options().write(true).open(t.path(name)).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        file.set_modified(when).unwrap();
+    };
+    set_age("month_old.bin", 45);
+    set_age("month_new.bin", 15);
+    set_age("fort_old.bin", 30);
+    set_age("fort_new.bin", 10);
+    let root = t.root_s();
+    let run = |args: &[&str]| {
+        Command::new(FIND)
+            .env("TZ", "UTC0")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Two-digit years pivot at 69/68, and YY-MM-DD and DD-Mon-YY work too.
+    for spec in [
+        "06/01/24 12:00:00 UTC",
+        "24-06-01 12:00:00 UTC",
+        "1 Jun 24 12:00:00 UTC",
+        "2024-06-01 08:00:00 AST",
+        "2024-06-01 17:30:00 IST",
+        "2024-06-01 08:30:00 NST",
+    ] {
+        let o = run(&[
+            &root,
+            "-newermt",
+            spec,
+            "-name",
+            "target.bin",
+            "-printf",
+            "%f\n",
+        ]);
+        assert!(
+            o.status.success(),
+            "{spec}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(
+            o.stdout.is_empty(),
+            "{spec} unexpectedly matched: {:?}",
+            o.stdout
+        );
+    }
+    for spec in [
+        "06/01/24 11:59:59 UTC",
+        "06/01/69 00:00:00 UTC",
+        "24-06-01 11:59:59 UTC",
+        "2024-06-01 07:59:59 AST",
+        "2024-06-01 17:29:59 IST",
+        "2024-06-01 00:00:00 NZST",
+    ] {
+        let o = run(&[
+            &root,
+            "-newermt",
+            spec,
+            "-name",
+            "target.bin",
+            "-printf",
+            "%f\n",
+        ]);
+        assert!(
+            o.status.success(),
+            "{spec}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            "target.bin",
+            "{spec}"
+        );
+    }
+    let o = run(&[
+        &root,
+        "-newermt",
+        "06/01/68 00:00:00 UTC",
+        "-name",
+        "target.bin",
+        "-printf",
+        "%f\n",
+    ]);
+    assert!(o.status.success());
+    assert!(o.stdout.is_empty());
+    // Unknown abbreviations remain parse errors.
+    let o = run(&[&root, "-newermt", "2024-06-01 00:00:00 HKT"]);
+    assert_eq!(o.status.code(), Some(1));
+
+    // Calendar months and fortnights rather than fixed 30/14-day seconds.
+    let o = run(&[
+        &root,
+        "-newermt",
+        "1 month ago",
+        "-name",
+        "month_*.bin",
+        "-printf",
+        "%f\n",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "month_new.bin",
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let o = run(&[
+        &root,
+        "-newermt",
+        "2 fortnights ago",
+        "-name",
+        "fort_*.bin",
+        "-printf",
+        "%f\n",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "fort_new.bin",
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn find_perm_symbolic_modes() {

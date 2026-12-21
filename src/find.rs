@@ -2718,6 +2718,36 @@ impl<'a> DateCursor<'a> {
             .parse()
             .ok()
     }
+    fn year_digits(&mut self, min: usize, max: usize) -> Option<i64> {
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && self.pos - start < max
+            && self.bytes[self.pos].is_ascii_digit()
+        {
+            self.pos += 1;
+        }
+        let len = self.pos - start;
+        if len < min {
+            self.pos = start;
+            return None;
+        }
+        let value: i64 = std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse()
+            .ok()?;
+        // GNU parse_datetime applies the POSIX 1969/2068 pivot only to
+        // exactly two-digit years; one-, three- and four-digit years are
+        // literal.
+        Some(if len == 2 {
+            if value >= 69 {
+                1900 + value
+            } else {
+                2000 + value
+            }
+        } else {
+            value
+        })
+    }
     fn skip_spaces(&mut self) {
         while matches!(self.peek(), Some(b' ') | Some(b'\t')) {
             self.pos += 1;
@@ -2774,17 +2804,28 @@ fn tz_abbrev_offset(word: &str) -> Option<i64> {
     let up = word.to_ascii_uppercase();
     Some(match up.as_str() {
         "Z" | "UT" | "UTC" | "GMT" | "WET" => 0,
-        "EST" => -5 * 3600,
-        "EDT" => -4 * 3600,
-        "CDT" => -5 * 3600,
+        "WEST" | "BST" | "CET" | "MET" | "WAT" => 3600,
+        "CEST" | "MEST" | "EET" | "CAT" | "SAST" => 2 * 3600,
+        "EEST" | "MSK" | "EAT" => 3 * 3600,
+        "MSD" => 4 * 3600,
+        "IST" => 5 * 3600 + 30 * 60,
+        "SGT" => 8 * 3600,
+        "JST" | "KST" => 9 * 3600,
+        "GST" => 10 * 3600,
+        "NZST" => 12 * 3600,
+        "NZDT" => 13 * 3600,
+        "BRST" => -2 * 3600,
+        "NDT" => -(2 * 3600 + 30 * 60),
+        "ADT" | "ART" | "BRT" => -3 * 3600,
+        "NST" => -(3 * 3600 + 30 * 60),
+        "AST" | "EDT" => -4 * 3600,
+        "EST" | "CDT" => -5 * 3600,
         "CST" | "MDT" => -6 * 3600,
         "MST" | "PDT" => -7 * 3600,
-        "PST" => -8 * 3600,
-        "CET" => 3600,
-        "WEST" => 3600,
-        "CEST" | "EET" => 2 * 3600,
-        "EEST" => 3 * 3600,
-        "JST" => 9 * 3600,
+        "PST" | "AKDT" => -8 * 3600,
+        "AKST" => -9 * 3600,
+        "HST" => -10 * 3600,
+        "SST" => -12 * 3600,
         _ => return None,
     })
 }
@@ -3058,7 +3099,7 @@ fn try_parse_day_month(c: &mut DateCursor) -> Option<(i64, u32, u32)> {
         c.pos = save;
         return None;
     }
-    let year = match c.digits(4, 4) {
+    let year = match c.year_digits(1, 4) {
         Some(y) => y,
         None => {
             c.pos = save;
@@ -3101,9 +3142,21 @@ fn parse_absolute_date(s: &str) -> Option<SystemTime> {
         c.pos = 8;
         return finish_date_time(&mut c, year, month, day);
     }
-    if run == 4 && matches!(c.bytes.get(4), Some(b'-') | Some(b'/')) {
-        let year = c.digits(4, 4)?;
-        c.pos += 1;
+    let year_first = (1..=4).contains(&run)
+        && (matches!(c.bytes.get(run), Some(b'-'))
+            || (run == 4 && matches!(c.bytes.get(run), Some(b'/'))));
+    if year_first {
+        let year = if run == 2 {
+            let y: i64 = std::str::from_utf8(&c.bytes[..2]).ok()?.parse().ok()?;
+            if y >= 69 {
+                1900 + y
+            } else {
+                2000 + y
+            }
+        } else {
+            std::str::from_utf8(&c.bytes[..run]).ok()?.parse().ok()?
+        };
+        c.pos = run + 1;
         let month = c.digits(1, 2)? as u32;
         if !matches!(c.peek(), Some(b'-') | Some(b'/')) {
             return None;
@@ -3121,7 +3174,7 @@ fn parse_absolute_date(s: &str) -> Option<SystemTime> {
                 if !c.eat(b'/') {
                     return None;
                 }
-                let year = c.digits(4, 4)?;
+                let year = c.year_digits(1, 4)?;
                 return finish_date_time(&mut c, year, month, day);
             }
             Some(b':') => {
@@ -3182,21 +3235,34 @@ fn add_seconds(t: SystemTime, secs: i64) -> Option<SystemTime> {
     }
 }
 
-fn unit_seconds(unit: &str) -> Option<i64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelUnit {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Fortnight,
+    Month,
+    Year,
+}
+
+fn parse_time_unit(unit: &str) -> Option<RelUnit> {
     Some(match unit.trim_end_matches('s') {
-        "second" | "sec" => 1,
-        "minute" | "min" => 60,
-        "hour" => 3_600,
-        "day" => 86_400,
-        "week" => 604_800,
-        "month" => 2_592_000,
-        "year" => 31_536_000,
+        "second" | "sec" => RelUnit::Second,
+        "minute" | "min" => RelUnit::Minute,
+        "hour" => RelUnit::Hour,
+        "day" => RelUnit::Day,
+        "week" => RelUnit::Week,
+        "fortnight" => RelUnit::Fortnight,
+        "month" => RelUnit::Month,
+        "year" => RelUnit::Year,
         _ => return None,
     })
 }
 
 /// Parse one or more `[+|-]N unit` terms, with an optional trailing `ago`.
-fn parse_relative_terms(c: &mut DateCursor) -> Option<Vec<(i64, i64)>> {
+fn parse_relative_terms(c: &mut DateCursor) -> Option<Vec<(i64, RelUnit)>> {
     let mut terms = Vec::new();
     loop {
         let save = c.pos;
@@ -3228,14 +3294,14 @@ fn parse_relative_terms(c: &mut DateCursor) -> Option<Vec<(i64, i64)>> {
                 break;
             }
         };
-        let unit_secs = match unit_seconds(&unit) {
+        let unit = match parse_time_unit(&unit) {
             Some(v) => v,
             None => {
                 c.pos = save;
                 break;
             }
         };
-        terms.push((sign.unwrap_or(1) * num, unit_secs));
+        terms.push((sign.unwrap_or(1) * num, unit));
         let save2 = c.pos;
         c.skip_spaces();
         if let Some(w) = c.alpha_word() {
@@ -3258,10 +3324,65 @@ fn parse_relative_terms(c: &mut DateCursor) -> Option<Vec<(i64, i64)>> {
     Some(terms)
 }
 
-fn apply_terms(mut base: SystemTime, terms: &[(i64, i64)]) -> Option<SystemTime> {
+/// Shift a local wall-clock time by calendar months. The day-of-month is
+/// kept and overflow normalizes into the following month (GNU parse_datetime
+/// turns 2020-01-31 + 1 month into 2020-03-02), while the local clock fields
+/// survive DST transitions unchanged.
+fn shift_local_months(base: SystemTime, months: i64) -> Option<SystemTime> {
+    let p = local_time_parts(base);
+    let month_index = p
+        .year
+        .checked_mul(12)?
+        .checked_add(p.month as i64 - 1)?
+        .checked_add(months)?;
+    let year = month_index.div_euclid(12);
+    if !(-1_000_000..=1_000_000).contains(&year) {
+        return None;
+    }
+    let month = (month_index.rem_euclid(12) + 1) as u32;
+    let day_num = days_from_civil(year, month, 1).checked_add(p.day as i64 - 1)?;
+    let (year, month, day) = civil_from_days(day_num);
+    let epoch = local_to_epoch(year, month, day, p.hour, p.minute, p.second);
+    Some(from_epoch_parts(epoch, p.nsec))
+}
+
+/// Shift a local wall-clock time by calendar days, preserving the local
+/// hour/minute/second across DST transitions.
+fn shift_local_days(base: SystemTime, days: i64) -> Option<SystemTime> {
+    let p = local_time_parts(base);
+    let day_num = days_from_civil(p.year, p.month, p.day).checked_add(days)?;
+    let (year, month, day) = civil_from_days(day_num);
+    let epoch = local_to_epoch(year, month, day, p.hour, p.minute, p.second);
+    Some(from_epoch_parts(epoch, p.nsec))
+}
+
+/// Apply relative terms with GNU's grouping: years/months first, then
+/// calendar days/weeks/fortnights, then elapsed hours/minutes/seconds.
+fn apply_terms(base: SystemTime, terms: &[(i64, RelUnit)]) -> Option<SystemTime> {
+    let mut months = 0i64;
+    let mut days = 0i64;
+    let mut seconds = 0i64;
     for &(n, unit) in terms {
-        let secs = n.checked_mul(unit)?;
-        base = add_seconds(base, secs)?;
+        match unit {
+            RelUnit::Year => months = months.checked_add(n.checked_mul(12)?)?,
+            RelUnit::Month => months = months.checked_add(n)?,
+            RelUnit::Fortnight => days = days.checked_add(n.checked_mul(14)?)?,
+            RelUnit::Week => days = days.checked_add(n.checked_mul(7)?)?,
+            RelUnit::Day => days = days.checked_add(n)?,
+            RelUnit::Hour => seconds = seconds.checked_add(n.checked_mul(3600)?)?,
+            RelUnit::Minute => seconds = seconds.checked_add(n.checked_mul(60)?)?,
+            RelUnit::Second => seconds = seconds.checked_add(n)?,
+        }
+    }
+    let mut base = base;
+    if months != 0 {
+        base = shift_local_months(base, months)?;
+    }
+    if days != 0 {
+        base = shift_local_days(base, days)?;
+    }
+    if seconds != 0 {
+        base = add_seconds(base, seconds)?;
     }
     Some(base)
 }
@@ -3366,8 +3487,8 @@ fn parse_relative_datetime(s: &str) -> Option<SystemTime> {
                 let base = if let Some(wd) = weekday_from_name(&second) {
                     weekday_base(wd, mode)
                 } else {
-                    let unit = unit_seconds(&second)?;
-                    add_seconds(SystemTime::now(), mode as i64 * unit)?
+                    let unit = parse_time_unit(&second)?;
+                    apply_terms(SystemTime::now(), &[(mode as i64, unit)])?
                 };
                 c.skip_spaces();
                 if c.pos == c.bytes.len() {
@@ -4417,6 +4538,15 @@ mod tests {
         assert_eq!(ymdhms(&parts("20200102")), (2020, 1, 2, 0, 0, 0));
         assert_eq!(ymdhms(&parts("2020/01/02")), (2020, 1, 2, 0, 0, 0));
         assert_eq!(ymdhms(&parts("01/02/2020")), (2020, 1, 2, 0, 0, 0));
+        // Exactly two-digit years use the POSIX 69/68 pivot; other digit
+        // counts are literal years, matching GNU parse_datetime.
+        assert_eq!(ymdhms(&parts("06/01/05")), (2005, 6, 1, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("06/01/68")), (2068, 6, 1, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("06/01/69")), (1969, 6, 1, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("24-06-01")), (2024, 6, 1, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("2 Jun 24")), (2024, 6, 2, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("02-Jun-69")), (1969, 6, 2, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("2 Jan 202")), (202, 1, 2, 0, 0, 0));
         for spec in [
             "Jan 2 2020",
             "Jan 2 2020 00:00:00",
@@ -4445,6 +4575,44 @@ mod tests {
             epoch_parts(t).0,
             days_from_civil(2020, 1, 2) * 86400 + 9 * 3600 + 4 * 60 + 5
         );
+        let utc_noon = days_from_civil(2020, 1, 2) * 86400 + 12 * 3600;
+        for spec in [
+            "2020-01-02 08:00 AST",
+            "2020-01-02 17:30 IST",
+            "2020-01-02 08:30 NST",
+            "2020-01-02 09:00 ART",
+            "2020-01-02 09:00 BRT",
+            "2020-01-02 23:00 NZDT",
+        ] {
+            let got = epoch_parts(parse_date_string(spec).unwrap()).0;
+            let expected = if spec.ends_with("NZDT") {
+                utc_noon - 2 * 3600
+            } else {
+                utc_noon
+            };
+            assert_eq!(got, expected, "{spec}");
+        }
+        assert_eq!(parse_time_unit("fortnights"), Some(RelUnit::Fortnight));
+        // Calendar month/year shifts keep local clock fields and let
+        // out-of-range days normalize into the next month (GNU behavior).
+        let base = from_epoch_parts(local_to_epoch(2020, 1, 31, 12, 0, 0), 0);
+        let parts_after = |terms: &[(i64, RelUnit)]| {
+            let p = local_time_parts(apply_terms(base, terms).unwrap());
+            (p.year, p.month, p.day, p.hour, p.minute)
+        };
+        assert_eq!(parts_after(&[(1, RelUnit::Month)]), (2020, 3, 2, 12, 0));
+        assert_eq!(parts_after(&[(-1, RelUnit::Month)]), (2019, 12, 31, 12, 0));
+        assert_eq!(
+            parts_after(&[(1, RelUnit::Month), (1, RelUnit::Day)]),
+            (2020, 3, 3, 12, 0)
+        );
+        assert_eq!(
+            parts_after(&[(1, RelUnit::Day), (1, RelUnit::Month)]),
+            (2020, 3, 3, 12, 0)
+        );
+        let leap = from_epoch_parts(local_to_epoch(2020, 2, 29, 12, 0, 0), 0);
+        let p = local_time_parts(apply_terms(leap, &[(1, RelUnit::Year)]).unwrap());
+        assert_eq!((p.year, p.month, p.day, p.hour), (2021, 3, 1, 12));
         for bad in [
             "2020-02-30",
             "2019-02-29",
@@ -4479,6 +4647,8 @@ mod tests {
         check_rel("1 day 2 hours ago", 86_400 - 7_200);
         check_rel("next week", 7 * 86_400);
         check_rel("last week", -7 * 86_400);
+        check_rel("2 fortnights", 28 * 86_400);
+        check_rel("2 fortnights ago", -28 * 86_400);
 
         let now = SystemTime::now();
         let two_days_ago = now - Duration::from_secs(2 * 86_400);
