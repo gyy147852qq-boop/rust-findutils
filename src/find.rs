@@ -2986,40 +2986,75 @@ fn parse_tz_opt(c: &mut DateCursor) -> Option<i64> {
     }
 }
 
-/// Complete a parsed calendar date with an optional time and timezone.
-fn finish_date_time(c: &mut DateCursor, year: i64, month: u32, day: u32) -> Option<SystemTime> {
+/// Recognize the `noon` / `midnight` time-of-day keywords.
+fn clock_keyword(c: &mut DateCursor) -> Option<(u32, u32, u32, u32)> {
+    let save = c.pos;
+    let word = c.alpha_word()?;
+    let clock = match word.as_str() {
+        "noon" => (12, 0, 0, 0),
+        "midnight" => (0, 0, 0, 0),
+        _ => {
+            c.pos = save;
+            return None;
+        }
+    };
+    Some(clock)
+}
+
+/// Parse an optional clock at the cursor: `HH[:MM[:SS[.frac]]] [am|pm]`, a
+/// bare ISO-8601 hour/minute (`20`, `0304`) as GNU parse_datetime reads it
+/// after a date, or the `noon` / `midnight` keywords. The cursor is left in
+/// place when no clock is recognized.
+fn parse_time_opt(c: &mut DateCursor) -> Option<(u32, u32, u32, u32)> {
+    let save = c.pos;
+    let mut run = 0usize;
+    while c.at(run).is_some_and(|b| b.is_ascii_digit()) {
+        run += 1;
+    }
+    if run > 0 {
+        let next = c.at(run);
+        if next == Some(b':') || matches!(next, Some(b'a' | b'A' | b'p' | b'P')) {
+            return parse_clock(c);
+        }
+        if run <= 2 {
+            let hour = c.digits(1, 2)?;
+            if hour > 23 {
+                c.pos = save;
+                return None;
+            }
+            return Some((hour as u32, 0, 0, 0));
+        }
+        if run <= 4 {
+            let v = c.digits(3, 4)?;
+            let (hour, minute) = (v / 100, v % 100);
+            if hour > 23 || minute > 59 {
+                c.pos = save;
+                return None;
+            }
+            return Some((hour as u32, minute as u32, 0, 0));
+        }
+        c.pos = save;
+        return None;
+    }
+    clock_keyword(c)
+}
+
+/// Assemble a calendar date and time with an optional timezone suffix.
+fn finish_date_with_clock(
+    c: &mut DateCursor,
+    year: i64,
+    month: u32,
+    day: u32,
+    clock: (u32, u32, u32, u32),
+) -> Option<SystemTime> {
+    let (hour, minute, second, nanos) = clock;
     if !valid_date(year, month, day) {
         return None;
     }
-    let had_t = matches!(c.peek(), Some(b'T') | Some(b't'));
-    if had_t {
-        c.pos += 1;
-    }
-    c.skip_spaces();
-    if had_t && !c.peek().is_some_and(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut hour = 0u32;
-    let mut minute = 0u32;
-    let mut second = 0u32;
-    let mut nanos = 0u32;
-    let mut has_clock = false;
-    if c.peek().is_some_and(|b| b.is_ascii_digit()) {
-        let (h, mi, sec, ns) = parse_clock(c)?;
-        hour = h;
-        minute = mi;
-        second = sec;
-        nanos = ns;
-        has_clock = true;
-        c.skip_spaces();
-    }
-    let tz_start = c.pos;
+    // GNU parse_datetime accepts a named timezone after a bare date but only
+    // allows numeric offsets when a time was given. Accepting date-only
+    // numeric offsets (`2020-01-02 +0800`) is a documented extension.
     let offset = parse_tz_opt(c);
-    // GNU parse_datetime accepts a named timezone after a bare date, but
-    // numeric offsets are only valid when an explicit time was given.
-    if !has_clock && matches!(c.bytes.get(tz_start), Some(b'+') | Some(b'-')) {
-        return None;
-    }
     c.skip_spaces();
     if c.pos != c.bytes.len() {
         return None;
@@ -3037,7 +3072,44 @@ fn finish_date_time(c: &mut DateCursor, year: i64, month: u32, day: u32) -> Opti
     Some(from_epoch_parts(epoch, nanos))
 }
 
-fn try_parse_month_leading(c: &mut DateCursor) -> Option<(i64, u32, u32)> {
+/// Complete a parsed calendar date with an optional time and timezone.
+fn finish_date_time(c: &mut DateCursor, year: i64, month: u32, day: u32) -> Option<SystemTime> {
+    if !valid_date(year, month, day) {
+        return None;
+    }
+    let had_t = matches!(c.peek(), Some(b'T') | Some(b't'));
+    if had_t {
+        c.pos += 1;
+    }
+    c.skip_spaces();
+    if had_t && !c.peek().is_some_and(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let clock_save = c.pos;
+    let (hour, minute, second, nanos) = match parse_time_opt(c) {
+        Some(clock) => {
+            c.skip_spaces();
+            clock
+        }
+        None => {
+            c.pos = clock_save;
+            (0, 0, 0, 0)
+        }
+    };
+    finish_date_with_clock(c, year, month, day, (hour, minute, second, nanos))
+}
+
+fn current_local_year() -> i64 {
+    local_time_parts(SystemTime::now()).year
+}
+
+/// Parse month-leading dates: `Jan 2 2020`, `Jan 2, 2020`, `Jan 2 202`
+/// (three or more digits are a literal year), `Jan 2, 20` (comma form takes
+/// a two-digit year with the POSIX 69/68 pivot), `Jan 2` (current year), and
+/// GNU's bare-number reading `Jan 2 20` (one or two digits are a time of day,
+/// so this is Jan 2 of the current year at 20:00). A year may also follow the
+/// time (`Jan 2 20 2020`, `Jan 2 20:30 2020`).
+fn parse_month_leading_date(c: &mut DateCursor) -> Option<SystemTime> {
     let save = c.pos;
     let word = c.alpha_word()?;
     let month = match month_from_name(&word) {
@@ -3054,29 +3126,94 @@ fn try_parse_month_leading(c: &mut DateCursor) -> Option<(i64, u32, u32)> {
         return None;
     }
     let day = match c.digits(1, 2) {
-        Some(d) => d,
+        Some(d) => d as u32,
         None => {
             c.pos = save;
             return None;
         }
     };
-    let before2 = c.pos;
     c.skip_spaces();
     let had_comma = c.eat(b',');
     if had_comma {
         c.skip_spaces();
-    } else if c.pos == before2 {
-        c.pos = save;
-        return None;
+        let year = match c.year_digits(1, 4) {
+            Some(y) => y,
+            None => {
+                c.pos = save;
+                return None;
+            }
+        };
+        return finish_date_time(c, year, month, day);
     }
-    let year = match c.digits(4, 4) {
-        Some(y) => y,
-        None => {
+    if !c.peek().is_some_and(|b| b.is_ascii_digit()) {
+        return finish_date_time(c, current_local_year(), month, day);
+    }
+    let mut run = 0usize;
+    while c.at(run).is_some_and(|b| b.is_ascii_digit()) {
+        run += 1;
+    }
+    if run >= 3 {
+        if run > 4 {
             c.pos = save;
             return None;
         }
-    };
-    Some((year, month, day as u32))
+        let year = match c.digits(3, 4) {
+            Some(y) => y,
+            None => {
+                c.pos = save;
+                return None;
+            }
+        };
+        return finish_date_time(c, year, month, day);
+    }
+    // One or two digits: GNU parse_datetime reads a bare hour (or a clock
+    // when followed by `:`/am/pm) and defaults the year to the current one.
+    let (hour, minute, second, nanos) =
+        if c.at(run) == Some(b':') || matches!(c.at(run), Some(b'a' | b'A' | b'p' | b'P')) {
+            match parse_clock(c) {
+                Some(clock) => clock,
+                None => {
+                    c.pos = save;
+                    return None;
+                }
+            }
+        } else {
+            let hour = match c.digits(1, 2) {
+                Some(h) => h,
+                None => {
+                    c.pos = save;
+                    return None;
+                }
+            };
+            if hour > 23 {
+                c.pos = save;
+                return None;
+            }
+            (hour as u32, 0, 0, 0)
+        };
+    let mut year = current_local_year();
+    let before_next = c.pos;
+    c.skip_spaces();
+    if c.peek().is_some_and(|b| b.is_ascii_digit()) {
+        let mut run2 = 0usize;
+        while c.at(run2).is_some_and(|b| b.is_ascii_digit()) {
+            run2 += 1;
+        }
+        if c.at(run2) == Some(b':') || run2 > 4 {
+            c.pos = save;
+            return None;
+        }
+        year = match c.year_digits(1, 4) {
+            Some(y) => y,
+            None => {
+                c.pos = save;
+                return None;
+            }
+        };
+    } else {
+        c.pos = before_next;
+    }
+    finish_date_with_clock(c, year, month, day, (hour, minute, second, nanos))
 }
 
 fn try_parse_day_month(c: &mut DateCursor) -> Option<(i64, u32, u32)> {
@@ -3123,16 +3260,18 @@ fn try_parse_day_month(c: &mut DateCursor) -> Option<(i64, u32, u32)> {
 
 /// Parse an absolute date/time:
 /// `YYYY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY`, `YYYYMMDD`, month-name forms
-/// (`Jan 2 2020`, `2 Jan 2020`, `January 2, 2020`, `02-Jan-2020`), and time-only
-/// `HH:MM[:SS[.frac]]` / `H[:MM]am|pm` (today), each with optional timezone.
+/// (`Jan 2 2020`, `2 Jan 2020`, `January 2, 2020`, `02-Jan-2020`, plus GNU's
+/// month-leading two-digit-number forms such as `Jan 2 20` and `Jan 2, 20`),
+/// and time-only `HH:MM[:SS[.frac]]` / `H[:MM]am|pm` (today), each with
+/// optional time, `noon`/`midnight`, and timezone names/offsets.
 fn parse_absolute_date(s: &str) -> Option<SystemTime> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
     }
     let mut c = DateCursor::new(trimmed);
-    if let Some((year, month, day)) = try_parse_month_leading(&mut c) {
-        return finish_date_time(&mut c, year, month, day);
+    if let Some(t) = parse_month_leading_date(&mut c) {
+        return Some(t);
     }
     c = DateCursor::new(trimmed);
     if let Some((year, month, day)) = try_parse_day_month(&mut c) {
@@ -3422,7 +3561,7 @@ fn date_with_clock(
 }
 
 fn clock_then_end(c: &mut DateCursor, base: SystemTime) -> Option<SystemTime> {
-    let (h, mi, se, ns) = parse_clock(c)?;
+    let (h, mi, se, ns) = parse_time_opt(c)?;
     c.skip_spaces();
     let offset = parse_tz_opt(c);
     c.skip_spaces();
@@ -3457,8 +3596,10 @@ fn weekday_base(wd: u32, mode: i8) -> SystemTime {
 }
 
 /// Parse GNU-style relative time expressions: `now`/`today`/`yesterday`/
-/// `tomorrow` with optional time or shifts, `N units [ago]`, `next`/`last
-/// <unit|weekday>`, and weekday names.
+/// `tomorrow` with optional time or shifts, `N units [ago]`, `next`/`last`
+/// <unit|weekday>, and weekday names. The `noon` / `midnight` keywords are
+/// accepted wherever a clock may follow a base (`tomorrow noon`,
+/// `2020-01-02 midnight`) and also stand alone as today 12:00 / 00:00.
 fn parse_relative_datetime(s: &str) -> Option<SystemTime> {
     let mut c = DateCursor::new(s);
     let first = c.alpha_word();
@@ -3482,13 +3623,35 @@ fn parse_relative_datetime(s: &str) -> Option<SystemTime> {
                     if c.pos == c.bytes.len() {
                         return Some(shifted);
                     }
-                    if c.peek().is_some_and(|b| b.is_ascii_digit()) {
-                        return clock_then_end(&mut c, shifted);
+                    return clock_then_end(&mut c, shifted);
+                }
+                return clock_then_end(&mut c, base);
+            }
+            "noon" | "midnight" => {
+                let hour = if word == "noon" { 12 } else { 0 };
+                let now = SystemTime::now();
+                c.skip_spaces();
+                if c.pos == c.bytes.len() {
+                    return Some(date_with_clock(now, hour, 0, 0, 0, None));
+                }
+                let tz_save = c.pos;
+                if let Some(off) = parse_tz_opt(&mut c) {
+                    c.skip_spaces();
+                    if c.pos == c.bytes.len() {
+                        return Some(date_with_clock(now, hour, 0, 0, 0, Some(off)));
                     }
                     return None;
                 }
-                if c.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    return clock_then_end(&mut c, base);
+                c.pos = tz_save;
+                if matches!(c.peek(), Some(b'+') | Some(b'-')) {
+                    let base = date_with_clock(now, hour, 0, 0, 0, None);
+                    let terms = parse_relative_terms(&mut c)?;
+                    let shifted = apply_terms(base, &terms)?;
+                    c.skip_spaces();
+                    if c.pos == c.bytes.len() {
+                        return Some(shifted);
+                    }
+                    return clock_then_end(&mut c, shifted);
                 }
                 return None;
             }
@@ -3506,10 +3669,7 @@ fn parse_relative_datetime(s: &str) -> Option<SystemTime> {
                 if c.pos == c.bytes.len() {
                     return Some(base);
                 }
-                if c.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    return clock_then_end(&mut c, base);
-                }
-                return None;
+                return clock_then_end(&mut c, base);
             }
             _ => {
                 if let Some(wd) = weekday_from_name(&word) {
@@ -3518,10 +3678,7 @@ fn parse_relative_datetime(s: &str) -> Option<SystemTime> {
                     if c.pos == c.bytes.len() {
                         return Some(base);
                     }
-                    if c.peek().is_some_and(|b| b.is_ascii_digit()) {
-                        return clock_then_end(&mut c, base);
-                    }
-                    return None;
+                    return clock_then_end(&mut c, base);
                 }
                 return None;
             }
@@ -3534,18 +3691,18 @@ fn parse_relative_datetime(s: &str) -> Option<SystemTime> {
         if c.pos == c.bytes.len() {
             return Some(base);
         }
-        if c.peek().is_some_and(|b| b.is_ascii_digit()) {
-            return clock_then_end(&mut c, base);
-        }
+        return clock_then_end(&mut c, base);
     }
     None
 }
 
 /// Parse a date/time specification for `-newerXt` predicates.
 /// Supported: `@EPOCH[.frac]`, GNU-style relative forms (`now`, `today`,
-/// `yesterday [TIME]`, `tomorrow [TIME]`, `N units [ago]`, `next`/`last`
-/// `<unit|weekday>`, weekday names with optional times), and absolute forms
-/// with optional times, am/pm and timezone names/offsets.
+/// `yesterday [TIME]`, `tomorrow [TIME]`, `noon`, `midnight`, `N units
+/// [ago]`, `next`/`last` `<unit|weekday>`, weekday names with optional
+/// times), and absolute forms with optional times, am/pm, timezone
+/// names/offsets (including date-only numeric offsets), and GNU's
+/// month-leading two-digit-number readings.
 fn parse_date_string(spec: &str) -> Option<SystemTime> {
     let s = spec.trim();
     if s.is_empty() {
@@ -4627,13 +4784,128 @@ mod tests {
         let leap = from_epoch_parts(local_to_epoch(2020, 2, 29, 12, 0, 0), 0);
         let p = local_time_parts(apply_terms(leap, &[(1, RelUnit::Year)]).unwrap());
         assert_eq!((p.year, p.month, p.day, p.hour), (2021, 3, 1, 12));
+        // noon / midnight stand alone as today 12:00 / 00:00 local and work
+        // after explicit dates or relative bases, with optional timezones.
+        let today = local_time_parts(SystemTime::now());
+        let noon = parts("noon");
+        assert_eq!(
+            (
+                noon.year,
+                noon.month,
+                noon.day,
+                noon.hour,
+                noon.minute,
+                noon.second
+            ),
+            (today.year, today.month, today.day, 12, 0, 0)
+        );
+        let midnight = parts("midnight");
+        assert_eq!(
+            (
+                midnight.year,
+                midnight.month,
+                midnight.day,
+                midnight.hour,
+                midnight.minute,
+                midnight.second
+            ),
+            (today.year, today.month, today.day, 0, 0, 0)
+        );
+        let expected_noon_utc =
+            days_from_civil(today.year, today.month, today.day) * 86400 + 12 * 3600;
+        assert_eq!(
+            epoch_parts(parse_date_string("noon UTC").unwrap()).0,
+            expected_noon_utc
+        );
+        assert_eq!(
+            epoch_parts(parse_date_string("2020-01-02 noon UTC").unwrap()).0,
+            days_from_civil(2020, 1, 2) * 86400 + 12 * 3600
+        );
+        assert_eq!(
+            epoch_parts(parse_date_string("2020-01-02 midnight UTC").unwrap()).0,
+            days_from_civil(2020, 1, 2) * 86400
+        );
+        let yest = local_time_parts(SystemTime::now() - Duration::from_secs(86_400));
+        let p = parts("yesterday midnight");
+        assert_eq!(
+            (p.year, p.month, p.day, p.hour, p.minute, p.second),
+            (yest.year, yest.month, yest.day, 0, 0, 0)
+        );
+        let tom = local_time_parts(SystemTime::now() + Duration::from_secs(86_400));
+        let p = parts("tomorrow noon");
+        assert_eq!(
+            (p.year, p.month, p.day, p.hour, p.minute, p.second),
+            (tom.year, tom.month, tom.day, 12, 0, 0)
+        );
+        let p = parts("next Monday noon");
+        assert_eq!(p.wday, 1);
+        assert_eq!((p.hour, p.minute, p.second), (12, 0, 0));
+        // Date-only explicit numeric offsets resolve to midnight in that zone.
+        assert_eq!(
+            epoch_parts(parse_date_string("2020-01-02 +0800").unwrap()).0,
+            days_from_civil(2020, 1, 2) * 86400 - 8 * 3600
+        );
+        assert_eq!(
+            epoch_parts(parse_date_string("2020-01-02 -0500").unwrap()).0,
+            days_from_civil(2020, 1, 2) * 86400 + 5 * 3600
+        );
+        assert_eq!(
+            epoch_parts(parse_date_string("2020-01-02 +08:00").unwrap()).0,
+            days_from_civil(2020, 1, 2) * 86400 - 8 * 3600
+        );
+        assert_eq!(
+            epoch_parts(parse_date_string("Jan 2 2020 +0800").unwrap()).0,
+            days_from_civil(2020, 1, 2) * 86400 - 8 * 3600
+        );
+        assert_eq!(
+            epoch_parts(parse_date_string("20200102 +0800").unwrap()).0,
+            days_from_civil(2020, 1, 2) * 86400 - 8 * 3600
+        );
+        // Month-leading dates: GNU reads a bare one/two-digit number as a
+        // time of day in the current year, while comma forms take a
+        // two-digit year with the POSIX 69/68 pivot.
+        let cur_year = today.year;
+        assert_eq!(ymdhms(&parts("Jan 2")), (cur_year, 1, 2, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 20")), (cur_year, 1, 2, 20, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 5")), (cur_year, 1, 2, 5, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 0:30")), (cur_year, 1, 2, 0, 30, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 3pm")), (cur_year, 1, 2, 15, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 12am")), (cur_year, 1, 2, 0, 0, 0));
+        assert_eq!(
+            epoch_parts(parse_date_string("Jan 2 20 UTC").unwrap()).0,
+            days_from_civil(cur_year, 1, 2) * 86400 + 20 * 3600
+        );
+        assert_eq!(
+            epoch_parts(parse_date_string("Jan 2 20 +0800").unwrap()).0,
+            days_from_civil(cur_year, 1, 2) * 86400 - 8 * 3600 + 20 * 3600
+        );
+        assert_eq!(ymdhms(&parts("Jan 2 2020 20")), (2020, 1, 2, 20, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 20 2020")), (2020, 1, 2, 20, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 5 2020")), (2020, 1, 2, 5, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 20:30 2020")), (2020, 1, 2, 20, 30, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 3pm 2020")), (2020, 1, 2, 15, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2 5 12")), (2012, 1, 2, 5, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2, 20")), (2020, 1, 2, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2, 68")), (2068, 1, 2, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2, 69")), (1969, 1, 2, 0, 0, 0));
+        assert_eq!(ymdhms(&parts("Jan 2, 20 12:00")), (2020, 1, 2, 12, 0, 0));
+        #[cfg(unix)]
+        assert_eq!(ymdhms(&parts("Jan 2, 202")), (202, 1, 2, 0, 0, 0));
+        // Bare hour and compact HHMM after any date form (GNU behavior).
+        assert_eq!(ymdhms(&parts("2020-01-02 20")), (2020, 1, 2, 20, 0, 0));
+        assert_eq!(ymdhms(&parts("2020-01-02 0304")), (2020, 1, 2, 3, 4, 0));
         for bad in [
             "2020-02-30",
             "2019-02-29",
             "2020-13-01",
-            "noon",
-            "midnight",
-            "2020-01-02 +0800",
+            "Jan 2 24",
+            "Jan 2 99",
+            "Jan 2 0am",
+            "Jan 2, ",
+            "Feb 29 2021",
+            "2020-01-02 +2500",
+            "2020-01-02 +0860",
+            "Jan 2 20 12:00",
         ] {
             assert!(parse_date_string(bad).is_none(), "{bad}");
         }

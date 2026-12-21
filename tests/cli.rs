@@ -2293,6 +2293,108 @@ fn find_newer_xy_two_digit_years_timezones_and_calendar_units() {
 
 #[cfg(unix)]
 #[test]
+fn find_newer_xy_noon_midnight_offsets_and_month_leading_dates() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let t = TempTree::new("newer-ext");
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let day_start = now_secs.div_euclid(86_400) * 86_400;
+    let year_out = Command::new("date").args(["-u", "+%Y"]).output().unwrap();
+    assert!(year_out.status.success());
+    let cur_year: i64 = String::from_utf8_lossy(&year_out.stdout)
+        .trim()
+        .parse()
+        .unwrap();
+    let utc_epoch = |year: i64, month: i64, day: i64, hour: i64| -> i64 {
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = if month > 2 { month - 3 } else { month + 9 };
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        (era * 146097 + doe - 719468) * 86_400 + hour * 3_600
+    };
+    let set_mtime = |name: &str, secs: i64| {
+        t.file(name, "x");
+        let file = fs::File::options().write(true).open(t.path(name)).unwrap();
+        let when = if secs >= 0 {
+            UNIX_EPOCH + Duration::from_secs(secs as u64)
+        } else {
+            UNIX_EPOCH - Duration::from_secs((-secs) as u64)
+        };
+        file.set_modified(when).unwrap();
+    };
+    let off_epoch = utc_epoch(2020, 1, 2, 0) - 8 * 3_600;
+    set_mtime("off_before", off_epoch - 1);
+    set_mtime("off_eq", off_epoch);
+    set_mtime("off_after", off_epoch + 1);
+    set_mtime("mid_before", day_start - 1);
+    set_mtime("mid_eq", day_start);
+    set_mtime("mid_after", day_start + 1);
+    let noon_epoch = day_start + 12 * 3_600;
+    set_mtime("noon_before", noon_epoch - 1);
+    set_mtime("noon_eq", noon_epoch);
+    set_mtime("noon_after", noon_epoch + 1);
+    let j2_epoch = utc_epoch(2020, 1, 2, 0);
+    set_mtime("ml_before", j2_epoch - 1);
+    set_mtime("ml_eq", j2_epoch);
+    set_mtime("ml_after", j2_epoch + 1);
+    let ml20_epoch = utc_epoch(2020, 1, 2, 20);
+    set_mtime("mly_eq", ml20_epoch);
+    set_mtime("mly_after", ml20_epoch + 1);
+    let cur_epoch = utc_epoch(cur_year, 1, 2, 20);
+    set_mtime("j2_before", cur_epoch - 1);
+    set_mtime("j2_eq", cur_epoch);
+    set_mtime("j2_after", cur_epoch + 1);
+
+    let root = t.root_s();
+    let run = |spec: &str, pattern: &str| {
+        Command::new(FIND)
+            .env("TZ", "UTC0")
+            .args([&root, "-name", pattern, "-newermt", spec, "-printf", "%f\n"])
+            .output()
+            .unwrap()
+    };
+    for (spec, pattern, expected) in [
+        ("midnight", "mid_*", "mid_after"),
+        ("noon", "noon_*", "noon_after"),
+        ("2020-01-02 +0800", "off_*", "off_after"),
+        ("Jan 2, 20", "ml_*", "ml_after"),
+        ("Jan 2 2020 20", "mly_*", "mly_after"),
+        ("Jan 2 20", "j2_*", "j2_after"),
+    ] {
+        let o = run(spec, pattern);
+        assert!(
+            o.status.success(),
+            "{spec}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(
+            sorted(out_lines(&o)),
+            vec![expected.to_string()],
+            "{spec}: {}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+    }
+    for bad in ["Jan 2 24", "Jan 2 99", "2020-01-02 +2500", "Jan 2, "] {
+        let o = Command::new(FIND)
+            .env("TZ", "UTC0")
+            .args([&root, "-newermt", bad])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "{bad}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("cannot figure out"),
+            "{bad}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn find_perm_symbolic_modes() {
     use std::os::unix::fs::PermissionsExt;
     let t = TempTree::new("perm-sym");
