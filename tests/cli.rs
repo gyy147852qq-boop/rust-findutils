@@ -573,6 +573,26 @@ fn find_files0_from_and_fprint() {
             .collect(),
     );
     assert_eq!(written, sorted(vec![t.s("b.log"), t.s("sub/deep/e.log")]));
+
+    // -fls writes the same ls-style listing to a file instead of stdout.
+    let lsfile = t.path("out.fls");
+    let o = run_find(&[
+        &t.root_s(),
+        "-name",
+        "*.log",
+        "-fls",
+        &lsfile.to_string_lossy(),
+    ]);
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(out_lines(&o).is_empty());
+    let listing = fs::read_to_string(&lsfile).unwrap();
+    assert_eq!(listing.lines().count(), 2, "listing={listing}");
+    assert!(listing.contains("b.log"), "listing={listing}");
+    assert!(listing.contains("e.log"), "listing={listing}");
 }
 
 #[test]
@@ -717,6 +737,43 @@ fn xargs_optional_long_args_and_abbreviations() {
     args.extend(echo_cmd());
     let o = run_xargs(&args, b"a b\n");
     assert_eq!(o.status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn xargs_replace_skips_command_and_matches_empty_pattern() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TempTree::new("xargs-replace-cmd");
+    let script = t.path("echR");
+    fs::write(&script, b"#!/bin/sh\nprintf 'CMD-RAN\\n'\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    // -I replaces in INITIAL-ARGS only; a matching pattern in COMMAND is
+    // left untouched (GNU tries to run the literal command name).
+    let args = s(&["-I", "R", &script.to_string_lossy(), "argR"]);
+    let o = run_xargs(&args, b"X\n");
+    assert!(
+        o.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(out_lines(&o), vec!["CMD-RAN"]);
+
+    // Empty replacement with INITIAL-ARGS fails like GNU.
+    let o = run_xargs(&s(&["-I", "", "echo", "hi"]), b"X\n");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("command too long"),
+        "stderr={}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // Empty replacement without INITIAL-ARGS runs the bare command once per
+    // input line, producing one blank echo line each.
+    let o = run_xargs(&s(&["--replace=", "echo"]), b"a\nb\n");
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(o.stdout, b"\n\n");
+    let o = run_xargs(&s(&["--replace=", "echo", "hi"]), b"");
+    assert_eq!(o.status.code(), Some(0));
+    assert!(o.stdout.is_empty());
 }
 
 #[test]

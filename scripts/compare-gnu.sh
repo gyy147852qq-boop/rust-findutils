@@ -367,6 +367,21 @@ compare "exec + echo"                     "$T" -name '*.log' -exec echo BATCH {}
 compare "execdir ; pwd"                   "$T" -name c.txt -execdir pwd ';'
 compare "fprint"                          "$T" -name '*.log' -fprint "$CMP_TMP.fp"
 if [ -f "$CMP_TMP.fp" ]; then rm -f "$CMP_TMP.fp"; fi
+FLS_G="$CMP_TMP.fls.gnu"
+FLS_R="$CMP_TMP.fls.rf"
+rm -f "$FLS_G" "$FLS_R"
+"$GNU_FIND" "$T" -name '*.log' -fls "$FLS_G" >"$CMP_TMP.gnu.out" 2>/dev/null; FG=$?
+"$RF_FIND" "$T" -name '*.log' -fls "$FLS_R" >"$CMP_TMP.rf.out" 2>/dev/null; FR=$?
+if [ "$FG" = "$FR" ] && diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
+   && diff -q "$FLS_G" "$FLS_R" >/dev/null; then
+  PASS=$((PASS+1))
+  echo "PASS: fls"
+else
+  FAIL=$((FAIL+1))
+  echo "FAIL: fls (gnu exit=$FG, rust exit=$FR)"
+  diff -u "$FLS_G" "$FLS_R" | head -20
+fi
+rm -f "$FLS_G" "$FLS_R"
 compare "quit"                            "$T" -name a.txt -print -quit
 compare "true/false"                      "$T" -name a.txt -true -o -name b.log -false
 compare "missing path exit code"          "$TMP/does-not-exist"
@@ -420,7 +435,8 @@ compare_xargs "exit 123"            "a\n" false
 compare_xargs "exit 127"            "a\n" no-such-command-xyz
 compare_xargs "-s too small"        "a\nb\n" -s 4 -x printf '%s\n'
 # Print only the assigned slot: which item lands in which slot is scheduling-dependent.
-compare_xargs "slot var -P 2"       "a\nb\nc\n" -P 2 -n 1 --process-slot-var=SLOT sh -c 'echo "$SLOT"' _
+# Keep each child alive briefly so both slots are guaranteed to overlap.
+compare_xargs "slot var -P 2"       "a\nb\nc\n" -P 2 -n 1 --process-slot-var=SLOT sh -c 'echo "$SLOT"; sleep 0.05' _
 compare_xargs "-a - stdin"          "x y\n" -a - -n 1 echo
 compare_xargs "-d octal"            "a:b:" -d '\72' -n 1 echo
 compare_xargs "-P 0"                "1\n2\n3\n" -P 0 -n 1 echo
@@ -467,6 +483,7 @@ compare_xargs "-d NUL silent truncation"    "a\0b:c\n" -d : -n1 printf '<%s>\n'
 compare_xargs "unmatched quote partial exec" "a \"b\n" printf '[%s]\n'
 compare_xargs "-I unmatched partial exec"   "good\nbad \"q\n" -I{} printf '[%s]\n' {}
 compare_xargs "-E STOP ignores malformed tail" "one\nSTOP\na \"b\n" -E STOP printf '<%s>\n'
+compare_xargs "empty --replace= no initial args" "a\nb\n" --replace= echo
 # Compare stdout, stderr and exit code under an identical minimal environment
 # (needed for --show-limits/ARG_MAX numbers and -t trace quoting).
 compare_xargs_full() {
@@ -486,6 +503,7 @@ compare_xargs_full() {
   fi
 }
 
+compare_xargs_full "empty -I with initial args" "X\n" -I "" echo hi
 compare_xargs "-E ignored with -0"          "a\0STOP\0b\0" -0 -E STOP printf '<%s>\n'
 compare_xargs_full "--show-limits stderr"   "a\n" --show-limits echo
 compare_xargs_full "-s clamp warning"       "a\n" -s 999999999 echo
@@ -525,6 +543,20 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ] && command -v script >/dev/null 2>&1;
   else
     FAIL=$((FAIL+1))
     echo "FAIL: xargs -p prompt (gnu='$prompt_out_gnu', rust='$prompt_out_rf')"
+  fi
+  if command -v setsid >/dev/null 2>&1; then
+    printf 'a\n' | setsid -w "$GNU_XARGS" -p -n1 echo >"$CMP_TMP.gnu.out" 2>"$CMP_TMP.gnu.err"; g=$?
+    printf 'a\n' | setsid -w "$RF_XARGS" -p -n1 echo >"$CMP_TMP.rf.out" 2>"$CMP_TMP.rf.err"; r=$?
+    if diff -q "$CMP_TMP.gnu.out" "$CMP_TMP.rf.out" >/dev/null \
+       && diff -q "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" >/dev/null \
+       && [ "$g" = "$r" ]; then
+      PASS=$((PASS+1))
+      echo "PASS: xargs -p without controlling terminal matches GNU"
+    else
+      FAIL=$((FAIL+1))
+      echo "FAIL: xargs -p no-tty (gnu exit=$g, rust exit=$r)"
+      diff -u "$CMP_TMP.gnu.err" "$CMP_TMP.rf.err" | head -20
+    fi
   fi
 fi
 

@@ -1055,10 +1055,29 @@ fn build_batches_raw(
                 }
                 replacement.extend_from_slice(part);
             }
-            let args: Vec<Arg> = base
-                .iter()
-                .map(|a| Arg::from_bytes(replace_all_bytes(a.as_bytes(), rep, &replacement)))
-                .collect();
+            let args: Vec<Arg> = if rep.is_empty() {
+                // GNU xargs: an empty replacement string with INITIAL-ARGS
+                // fails with "command too long"; without them the command
+                // still runs once per input line with no extra arguments.
+                if base.len() > 1 {
+                    return Err("command too long".to_string());
+                }
+                base.clone()
+            } else {
+                // `-I` substitutes only in INITIAL-ARGS, never in COMMAND.
+                let mut args = Vec::with_capacity(base.len());
+                if let Some((command, initial)) = base.split_first() {
+                    args.push(command.clone());
+                    for a in initial {
+                        args.push(Arg::from_bytes(replace_all_bytes(
+                            a.as_bytes(),
+                            rep,
+                            &replacement,
+                        )));
+                    }
+                }
+                args
+            };
             let cost: usize = args.iter().map(arg_cost).sum();
             if cost > opts.max_chars {
                 return Err(format!(
@@ -1352,23 +1371,25 @@ impl Agg {
     }
 }
 
-fn confirm_interactive(args: &[Arg]) -> bool {
-    let tty = File::open("/dev/tty").or_else(|_| File::open("CONIN$"));
-    let mut tty = match tty {
-        Ok(t) => t,
-        Err(_) => return false,
+fn confirm_interactive(args: &[Arg]) -> Result<bool, io::Error> {
+    let line = args
+        .iter()
+        .map(|a| quote_for_trace_bytes(a.as_bytes()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // GNU xargs prints the command line before opening /dev/tty, so a failed
+    // open leaves just the command text followed by the error on stderr.
+    let _ = write!(io::stderr(), "{line}");
+    let _ = io::stderr().flush();
+    let mut tty = if cfg!(windows) {
+        File::open("CONIN$")?
+    } else {
+        File::open("/dev/tty")?
     };
-    let prompt = format!(
-        "{}?...",
-        args.iter()
-            .map(|a| quote_for_trace_bytes(a.as_bytes()))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    let _ = write!(io::stderr(), "{prompt}");
+    let _ = write!(io::stderr(), "?...");
     let _ = io::stderr().flush();
     let mut b = [0u8; 1];
-    match tty.read(&mut b) {
+    let answer = match tty.read(&mut b) {
         Ok(1) => {
             // Drain up to the end of the answer line, like GNU xargs, so
             // subsequent prompts don't read the leftover newline.
@@ -1381,13 +1402,25 @@ fn confirm_interactive(args: &[Arg]) -> bool {
             matches!(b[0], b'y' | b'Y')
         }
         _ => false,
-    }
+    };
+    Ok(answer)
 }
 
 fn run_one(args: &[Arg], opts: &XargsOptions, slot: usize, slot_var: Option<&OsStr>) -> i32 {
     if opts.interactive {
-        if !confirm_interactive(args) {
-            return 0;
+        match confirm_interactive(args) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(e) => {
+                let tty = if cfg!(windows) { "CONIN$" } else { "/dev/tty" };
+                let msg = e.to_string();
+                let msg = msg.split(" (os error ").next().unwrap_or(&msg);
+                let _ = writeln!(
+                    io::stderr(),
+                    "xargs: failed to open {tty} for reading: {msg}"
+                );
+                return -1;
+            }
         }
     } else if opts.verbose {
         let line = args
@@ -1450,6 +1483,9 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions, slot_var: Option
         let mut agg = Agg { code: 0 };
         for b in &batches {
             let c = run_one(b, opts, 0, slot_var);
+            if c < 0 {
+                return 1;
+            }
             agg.merge(c);
             if c == 124 || c == 126 || c == 127 {
                 break;
@@ -1486,13 +1522,14 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions, slot_var: Option
                 break;
             }
             let c = run_one(&job, &o, slot, slot_var_thread.as_deref());
-            if c == 124 {
+            if c < 0 || c == 124 {
                 stop_flag.store(true, Ordering::SeqCst);
             }
             let _ = tx.send(c);
         }));
     }
     drop(res_tx);
+    drop(job_rx);
     let total = batches.len();
     let mut sent = 0usize;
     // Sending may block when the bounded channel is full; drain results in a
@@ -1516,7 +1553,13 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions, slot_var: Option
     });
     let mut agg = Agg { code: 0 };
     let mut done = 0usize;
+    let mut prompt_error = false;
     for c in res_rx {
+        if c < 0 {
+            prompt_error = true;
+            stop.store(true, Ordering::SeqCst);
+            continue;
+        }
         agg.merge(c);
         done += 1;
         if c == 124 {
@@ -1528,7 +1571,11 @@ fn execute_batches(batches: Vec<Vec<Arg>>, opts: &XargsOptions, slot_var: Option
         let _ = h.join();
     }
     let _ = (total, done);
-    agg.code
+    if prompt_error {
+        1
+    } else {
+        agg.code
+    }
 }
 
 /// Entry point for string callers; equivalent to `run_os` for UTF-8 argv.
@@ -2139,9 +2186,11 @@ mod tests {
             ..Default::default()
         };
         let ti = tokenize(b"p\xffq r\n", &oi).unwrap();
-        let bi = build_batches_raw(&ti, &oi, &raw_base(&["pre-{}", "{}"]), Some(b"{}")).unwrap();
-        assert_eq!(bi[0][0].as_bytes(), b"pre-p\xffq r");
-        assert_eq!(bi[0][1].as_bytes(), b"p\xffq r");
+        let bi =
+            build_batches_raw(&ti, &oi, &raw_base(&["echo", "pre-{}", "{}"]), Some(b"{}")).unwrap();
+        assert_eq!(bi[0][0].as_bytes(), b"echo");
+        assert_eq!(bi[0][1].as_bytes(), b"pre-p\xffq r");
+        assert_eq!(bi[0][2].as_bytes(), b"p\xffq r");
 
         // -s accounting counts raw bytes (2 + NUL = 3), not the 3-byte
         // replacement character in the lossy view.
@@ -2153,6 +2202,37 @@ mod tests {
         let bc = build_batches_raw(&tc, &oc, &raw_base(&["e"]), None).unwrap();
         assert_eq!(bc.len(), 1);
         assert_eq!(bc[0][1].as_bytes(), b"x\xff");
+    }
+
+    #[test]
+    fn replace_mode_skips_command_and_handles_empty_pattern() {
+        let oi = XargsOptions {
+            replace_str: Some("{}".to_string()),
+            max_chars: 1000,
+            ..Default::default()
+        };
+        let ti = tokenize(b"X\n", &oi).unwrap();
+        let bi = build_batches_raw(&ti, &oi, &raw_base(&["ec{}", "hi{}"]), Some(b"{}")).unwrap();
+        assert_eq!(bi[0][0].as_bytes(), b"ec{}");
+        assert_eq!(bi[0][1].as_bytes(), b"hiX");
+
+        let oe = XargsOptions {
+            replace_str: Some(String::new()),
+            max_chars: 1000,
+            ..Default::default()
+        };
+        let te = tokenize(b"X\n", &oe).unwrap();
+        assert!(build_batches_raw(&te, &oe, &raw_base(&["echo", "hi"]), Some(b"")).is_err());
+        let be = build_batches_raw(&te, &oe, &raw_base(&["echo"]), Some(b"")).unwrap();
+        assert_eq!(be.len(), 1);
+        assert_eq!(be[0].len(), 1);
+        assert_eq!(be[0][0].as_bytes(), b"echo");
+        let te_empty = tokenize(b"", &oe).unwrap();
+        assert!(
+            build_batches_raw(&te_empty, &oe, &raw_base(&["echo", "hi"]), Some(b""))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]

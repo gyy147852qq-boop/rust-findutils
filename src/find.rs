@@ -191,6 +191,9 @@ pub enum Leaf {
         format: Vec<u8>,
     },
     Ls,
+    Fls {
+        file: Vec<u8>,
+    },
     Delete,
     Exec(ExecAction),
     Prune,
@@ -216,6 +219,7 @@ impl Expr {
                     | Leaf::Fprint { .. }
                     | Leaf::Fprintf { .. }
                     | Leaf::Ls
+                    | Leaf::Fls { .. }
                     | Leaf::Delete
                     | Leaf::Exec(_)
             ),
@@ -658,6 +662,9 @@ impl ParserState {
             "-print" => Leaf::Print { nul: false },
             "-print0" => Leaf::Print { nul: true },
             "-ls" => Leaf::Ls,
+            "-fls" => Leaf::Fls {
+                file: self.take_arg_raw(&tok)?,
+            },
             "-delete" => Leaf::Delete,
             "-printf" => {
                 let format = self.take_arg_raw(&tok)?;
@@ -2115,6 +2122,11 @@ fn eval_leaf(leaf: &Leaf, ctx: &Ctx) -> bool {
         Leaf::Ls => {
             let bytes = format_ls(ctx, cur);
             ctx.write_out(&bytes);
+            true
+        }
+        Leaf::Fls { file } => {
+            let bytes = format_ls(ctx, cur);
+            ctx.write_file(file, &bytes);
             true
         }
         Leaf::Delete => {
