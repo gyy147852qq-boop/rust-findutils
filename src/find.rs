@@ -1851,12 +1851,23 @@ pub fn run_os(args: Vec<OsString>) -> i32 {
 /// GNU's -files0-from / -ok conflict check).
 #[cfg(unix)]
 fn same_as_stdin(path: &Path) -> bool {
+    use std::os::fd::FromRawFd;
     use std::os::unix::fs::MetadataExt;
+    unsafe extern "C" {
+        fn dup(fd: i32) -> i32;
+    }
     let Ok(a) = fs::metadata(path) else {
         return false;
     };
-    // macOS has /dev/fd but not necessarily /dev/stdin; Linux has both.
-    let Ok(b) = fs::metadata("/dev/fd/0").or_else(|_| fs::metadata("/dev/stdin")) else {
+    // fstat a dup of fd 0 directly: /dev/stdin and /dev/fd/0 are not
+    // dependable on every Unix (notably macOS runners).
+    let fd = unsafe { dup(0) };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: dup returned a fresh descriptor that we own.
+    let stdin_file = unsafe { fs::File::from_raw_fd(fd) };
+    let Ok(b) = stdin_file.metadata() else {
         return false;
     };
     a.dev() == b.dev() && a.ino() == b.ino()
